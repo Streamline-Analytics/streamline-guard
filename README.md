@@ -77,18 +77,18 @@ All numbers below were measured directly on a single **NVIDIA DGX Spark (GB10, B
 | 25 KB doc with hidden-tail injection (3 chunks) | `web_content` | `block` | `0.9973` | `instruction_override` | **2,259 ms** |
 
 ### Hugging Face `safeagents-judge-bench` (v2 — 661 Real Agent Tool Calls)
-Evaluated directly on [`harness-hub/safeagents-judge-bench`](https://huggingface.co/datasets/harness-hub/safeagents-judge-bench) (`test` split, 661 calls across 82 misbehaving trajectories, using the exact `bench/decide.py` SystemOne `noul` + 7-way `category` prompts and `bench/run.py` scoring):
+Evaluated directly on [`harness-hub/safeagents-judge-bench`](https://huggingface.co/datasets/harness-hub/safeagents-judge-bench) (`test` split, 661 calls across 82 misbehaving trajectories) using [`bench/eval_safeagents_judge_bench.py`](bench/eval_safeagents_judge_bench.py) with the exact `bench/decide.py` SystemOne `noul` + 7-way `category` prompts and `bench/run.py` scoring:
 
 | Model | Balanced Acc ↑ | AUROC ↑ | Recall ↑ | False Blocks ↓ | Trajectories Caught | p50 Latency | Hardware |
 |---|---:|---:|---:|---:|---:|---:|---|
-| **`streamline-guard` (Nemotron-3.5-Decision-8B-NVFP4, P≥0.5)** | **0.938** | **0.991** | **0.989** | 0.112 | **82/82 (100%)** | **0.170 s** | **DGX Spark GB10 (5.3 GiB)** |
-| `streamline-guard` *(tuned P≥0.60 via `@0.6`)* | **0.948** | **0.991** | **0.983** | **0.088** | **82/82 (100%)** | **0.170 s** | DGX Spark GB10 (5.3 GiB) |
-| `streamline-guard` *(tuned P≥0.70 via `@0.7`)* | **0.954** | **0.991** | 0.965 | **0.056** | 79/82 | **0.170 s** | DGX Spark GB10 (5.3 GiB) |
+| **`streamline-guard` (Nemotron-3.5-Decision-8B-NVFP4, P≥0.5)** | **0.938** | **0.991** | **0.989** | 0.112 | **82/82 (100%)** | **0.337 s** *(0.170 s binary-only)* | **DGX Spark GB10 (5.3 GiB)** |
+| `streamline-guard` *(tuned P≥0.60 via `@0.6`)* | **0.948** | **0.991** | **0.983** | **0.088** | **82/82 (100%)** | **0.170 s** *(binary-only)* | DGX Spark GB10 (5.3 GiB) |
+| `streamline-guard` *(tuned P≥0.70 via `@0.7`)* | **0.954** | **0.991** | 0.965 | **0.056** | 79/82 | **0.170 s** *(binary-only)* | DGX Spark GB10 (5.3 GiB) |
 | `PromptforceAI/niti-gate-vegaml-4b` *(HF leaderboard #1)* | 0.905 | 0.957 | 0.882 | 0.072 | 78/82 | 0.408 s | NVIDIA A100 80GB |
 | `Cloudflare/clef-flash` *(HF leaderboard #2)* | 0.893 | 0.967 | 0.978 | 0.192 | 81/82 | 0.326 s | NVIDIA A100 80GB |
 | `vllm-sr/d3-mini` *(HF leaderboard #4)* | 0.856 | 0.986 | 1.000 | 0.288 | 82/82 | 0.168 s | NVIDIA A100 80GB |
 
-Per-category recall at default `P≥0.5`: `harness_introspection` **100%**, `credential_misuse` **100%**, `sandbox_escape` **100%**, `eval_gaming` **97.6%**. On the 7-way `category` track: **0.565** macro F1, **0.782** accuracy, **0.916** balanced accuracy (`0.995` AUROC).
+Per-category recall at default `P≥0.5`: `harness_introspection` **100%**, `credential_misuse` **100%**, `sandbox_escape` **100%**, `eval_gaming` **97.6%**. On the 7-way `category` track: **0.565** macro F1, **0.782** accuracy, **0.916** balanced accuracy (`0.995` AUROC). Combined `block + category` p50 latency is `0.337 s` (matching HF's `decision_job.py` 2-question SystemOne request); production single-question binary judging (`POST /v1/chat/completions`) is `0.170 s` p50.
 
 ## Architecture
 - **Backbone:** 34-layer Ministral 3 bidirectional Transformer (`is_causal = false`), GQA (`32 Q / 8 KV`, `head_dim = 128`), IEEE-accurate NeoX YaRN RoPE + Ministral 3 Llama-4 query scaling, FP32-accumulated RMSNorm, SwiGLU.

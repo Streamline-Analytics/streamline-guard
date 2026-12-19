@@ -1,6 +1,6 @@
 [package]
 name = "streamline-guard"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 description = "Pure-Rust + CUDA 13 single-binary inference engine for NVIDIA Nemotron 3.5 Decision 8B (NVFP4/FP8/BF16) and indirect prompt-injection firewall"
