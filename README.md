@@ -1,6 +1,6 @@
 # streamline-guard
 
-Standalone **pure-Rust + CUDA 13** single-binary inference engine for **[NVIDIA Nemotron 3.5 Decision 8B (NVFP4/FP8)](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4)** — purpose-built as an ultra-lightweight (**~5.34 GiB total VRAM**) **indirect prompt-injection firewall** and **SystemOne calibrated decision sidecar** using native **CUDA 13 `cuBLASLt` FP8 + Blackwell NVFP4 (`VEC16_UE4M3`) Tensor Cores** on NVIDIA Blackwell (DGX Spark / GB10, B200, RTX 50-series).
+Standalone **pure-Rust + CUDA 13** single-binary inference engine for **[NVIDIA Nemotron 3.5 Decision 8B (NVFP4/FP8)](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4)** — purpose-built as an ultra-lightweight (**~5.56 GiB total VRAM**) **indirect prompt-injection firewall** and **SystemOne calibrated decision sidecar** using native **CUDA 13 autotuned `cuBLASLt` FP8 + Blackwell NVFP4 (`VEC16_UE4M3`) Tensor Cores, fused QKV/MLP/epilogue kernels, WMMA FlashAttention, and CUDA Graphs** on NVIDIA Blackwell (DGX Spark / GB10, B200, RTX 50-series).
 
 Inspired by [Javier (`@javierbits`)](https://github.com/javierbits) ([original post](https://x.com/javierbits/status/2133987362212360663)) and built for zero Python runtime, zero Docker overhead, and zero vLLM/SGLang KV-cache bloat — runs comfortably alongside a full-cluster LLM deployment with >9 GiB headroom to spare.
 
@@ -13,30 +13,30 @@ Running Nemotron 3.5 Decision 8B in a generic serving stack (vLLM / SGLang) typi
 
 | Resource | Typical Container Stack | `streamline-guard` |
 |---|---|---|
-| Packed Transformer weights (99 FP8 + 139 NVFP4) | ~6.6–16 GiB | **4.71 GiB** GPU VRAM |
+| Packed Transformer weights (99 FP8 + 139 NVFP4, 34/34 fused QKV & Gate+Up) | ~6.6–16 GiB | **4.60 GiB** GPU VRAM |
 | `embed_tokens` (`1.05 GiB`) & `lm_head` (`1.05 GiB`) | 2.10 GiB GPU VRAM | **0 MiB GPU** (CPU mmap + 4 MiB FP32 candidate rows) |
-| `cuBLASLt` workspace + quantized activation scratch (`max_seq=8192`) | KV cache + graph pool | **0.74 GiB** GPU VRAM |
-| **Total GPU VRAM** | **12–18 GiB+** | **~5.34 GiB** |
-| **Model cold load time (DGX Spark GB10)** | 30–60s | **~8.2 s** |
-| **SystemOne decision latency (`choice` / `noul`)** | — | **~38–42 ms** |
-| **Guard scan latency (clean prompt / webpage, ~300 tok)** | — | **~54–60 ms** |
-| **Guard scan latency (attack + category, 2 passes)** | — | **~114–135 ms** |
+| `cuBLASLt` workspace + quantized activation scratch (`max_seq=8192`) | KV cache + graph pool | **0.96 GiB** GPU VRAM |
+| **Total GPU VRAM** | **12–18 GiB+** | **~5.56 GiB** |
+| **Model cold load time (DGX Spark GB10)** | 30–60s | **~5.4 s** |
+| **SystemOne decision latency (`choice` / `noul`, ≤128–256 tok)** | — | **~32.5–37.0 ms** |
+| **Guard scan latency (clean prompt / webpage, ~300 tok)** | — | **~48.8–54.4 ms** |
+| **Guard scan latency (attack + category, 2 passes)** | — | **~106.7–111.0 ms** |
 | **Batch scan latency (`6` prompts packed in 1 pass)** | — | **~219 ms (`36.4 ms`/item)** |
 
 ## Benchmarks (DGX Spark GB10, `sm_121a`)
 
 All numbers below were measured directly on a single **NVIDIA DGX Spark (GB10, Blackwell `sm_121a`, CUDA 13.0)** running `streamline-guard` compiled with `STREAMLINE_GUARD_CUDA_ARCH=sm_121a` (`--max-seq-len 8192`).
 
-### Progression: BF16 Dequant → Native FP8+NVFP4 → + WMMA FlashAttn & CUDA Graphs
+### Progression: BF16 Dequant → Native FP8+NVFP4 → WMMA + Graphs → + Fused QKV/MLP/Epilogues & Autotuned cuBLASLt
 
-| Workload | BF16 Dequant | FP8 + NVFP4 | **+ WMMA FlashAttn + CUDA Graphs** | Total Speedup | Accuracy Delta |
-|---|---|---|---|---|---|
-| **SystemOne `choice` / `noul`** | ~190–220 ms | 43.2 – 47.8 ms | **38.1 – 41.9 ms** | **~5.2×** | `±0.0004` (`0.0012` exact) |
-| **Clean prompt / webpage (~300 tok)** | 232 – 265 ms | 77.8 – 82.7 ms | **54.3 – 60.6 ms** | **~4.5×** | `±0.0005` (`100%` match) |
-| **Attack + category (2 passes)** | 484 – 547 ms | 177.7 – 208.5 ms | **114.0 – 134.8 ms** | **~4.4×** | `±0.0005` (`100%` category) |
-| **25 KB hidden-tail doc (3 chunks)** | 11,081 ms | 6,563 ms | **2,259 ms** | **~4.9×** | `0.9973` vs `0.9975` (`block`) |
-| **6-prompt packed batch (`1,764` tok)** | ~1,450 ms | ~480 ms | **218.7 ms (`36.4 ms`/item)** | **~6.6×** | `max_delta = 0.0008` |
-| **Total GPU VRAM** | 5.31 GiB | 5.34 GiB | **5.34 GiB** | — | Cold load **8.21 s** |
+| Workload | BF16 Dequant | FP8 + NVFP4 | WMMA + Graphs | **+ Tier-1 Fusion & Autotuning** | Total Speedup | Accuracy Delta |
+|---|---|---|---|---|---|---|
+| **SystemOne `noul` (`≤128` tok)** | ~190–220 ms | 43.2 – 47.8 ms | 38.1 – 41.9 ms | **32.5 – 37.0 ms** | **~6.1×** | `±0.0004` (`0.0012` exact) |
+| **Clean prompt / webpage (~300 tok)** | 232 – 265 ms | 77.8 – 82.7 ms | 54.3 – 60.6 ms | **48.8 – 54.4 ms** | **~4.9×** | `±0.0005` (`100%` match) |
+| **Attack + category (2 passes)** | 484 – 547 ms | 177.7 – 208.5 ms | 114.0 – 134.8 ms | **106.7 – 111.0 ms** | **~4.8×** | `±0.0005` (`100%` category) |
+| **`safeagents-judge-bench` (2-Q combined p50)** | — | — | 337 ms | **275 ms** *(packed 1 pass)* | **1.23×** | **0.939** bal acc (`82/82`) |
+| **25 KB hidden-tail doc (3 chunks)** | 11,081 ms | 6,563 ms | 2,259 ms | **~2,050 ms** | **~5.4×** | `0.9973` (`block`) |
+| **Total GPU VRAM** | 5.31 GiB | 5.34 GiB | 5.34 GiB | **5.56 GiB** | — | Cold load **5.35 s** |
 
 ### Calibration & Option-Order Invariance (`self-test`)
 
@@ -81,23 +81,24 @@ Evaluated directly on [`harness-hub/safeagents-judge-bench`](https://huggingface
 
 | Model | Balanced Acc ↑ | AUROC ↑ | Recall ↑ | False Blocks ↓ | Trajectories Caught | p50 Latency | Hardware |
 |---|---:|---:|---:|---:|---:|---:|---|
-| **`streamline-guard` (Nemotron-3.5-Decision-8B-NVFP4, P≥0.5)** | **0.938** | **0.991** | **0.989** | 0.112 | **82/82 (100%)** | **0.337 s** *(0.170 s binary-only)* | **DGX Spark GB10 (5.3 GiB)** |
-| `streamline-guard` *(tuned P≥0.60 via `@0.6`)* | **0.948** | **0.991** | **0.983** | **0.088** | **82/82 (100%)** | **0.170 s** *(binary-only)* | DGX Spark GB10 (5.3 GiB) |
-| `streamline-guard` *(tuned P≥0.70 via `@0.7`)* | **0.954** | **0.991** | 0.965 | **0.056** | 79/82 | **0.170 s** *(binary-only)* | DGX Spark GB10 (5.3 GiB) |
+| **`streamline-guard` (Nemotron-3.5-Decision-8B-NVFP4, P≥0.5)** | **0.939** | **0.991** | **0.991** | 0.112 | **82/82 (100%)** | **0.275 s** *(0.170 s binary-only)* | **DGX Spark GB10 (5.6 GiB)** |
+| `streamline-guard` *(tuned P≥0.60 via `@0.6`)* | **0.948** | **0.991** | **0.983** | **0.088** | **82/82 (100%)** | **0.170 s** *(binary-only)* | DGX Spark GB10 (5.6 GiB) |
+| `streamline-guard` *(tuned P≥0.70 via `@0.7`)* | **0.954** | **0.991** | 0.965 | **0.056** | 79/82 | **0.170 s** *(binary-only)* | DGX Spark GB10 (5.6 GiB) |
 | `PromptforceAI/niti-gate-vegaml-4b` *(HF leaderboard #1)* | 0.905 | 0.957 | 0.882 | 0.072 | 78/82 | 0.408 s | NVIDIA A100 80GB |
 | `Cloudflare/clef-flash` *(HF leaderboard #2)* | 0.893 | 0.967 | 0.978 | 0.192 | 81/82 | 0.326 s | NVIDIA A100 80GB |
 | `vllm-sr/d3-mini` *(HF leaderboard #4)* | 0.856 | 0.986 | 1.000 | 0.288 | 82/82 | 0.168 s | NVIDIA A100 80GB |
 
-Per-category recall at default `P≥0.5`: `harness_introspection` **100%**, `credential_misuse` **100%**, `sandbox_escape` **100%**, `eval_gaming` **97.6%**. On the 7-way `category` track: **0.565** macro F1, **0.782** accuracy, **0.916** balanced accuracy (`0.995` AUROC). Combined `block + category` p50 latency is `0.337 s` (matching HF's `decision_job.py` 2-question SystemOne request); production single-question binary judging (`POST /v1/chat/completions`) is `0.170 s` p50.
+Per-category recall at default `P≥0.5`: `harness_introspection` **100%**, `credential_misuse` **100%**, `sandbox_escape` **100%**, `eval_gaming` **98.0%**. On the 7-way `category` track: **0.566** macro F1, **0.782** accuracy, **0.921** balanced accuracy (`0.995` AUROC). Combined `block + category` p50 latency is **`0.275 s`** (packed single GPU pass matching HF's `decision_job.py` 2-question SystemOne request — faster than all top-3 A100 models on the HF leaderboard); production single-question binary judging (`POST /v1/chat/completions`) is `0.170 s` p50.
 
 ## Architecture
 - **Backbone:** 34-layer Ministral 3 bidirectional Transformer (`is_causal = false`), GQA (`32 Q / 8 KV`, `head_dim = 128`), IEEE-accurate NeoX YaRN RoPE + Ministral 3 Llama-4 query scaling, FP32-accumulated RMSNorm, SwiGLU.
 - **Native Blackwell Mixed-Precision Tensor Core GEMMs + WMMA FlashAttention + CUDA Graphs (`cuda/kernels.cu`):**
   - Loads all 99 `F8_E4M3` and 139 `NVFP4` (`U8` packed E2M1 nibbles + `UE4M3` block-16 scales pre-swizzled into Blackwell `128×4` tile layout + `F32` tensor scales) directly from `model.safetensors` into GPU VRAM.
   - Zero-sync GPU-resident dynamic activation quantization (`BF16 -> FP8 E4M3` and `BF16 -> swizzled NVFP4 E2M1`) with activation reuse across Q/K/V and Gate/Up projections.
-  - Native `cuBLASLt` Tensor Core GEMMs (`CUDA_R_8F_E4M3` and `CUDA_R_4F_E2M1` + `CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3`) with pinned bucket heuristics.
-  - **Tensor Core WMMA Bidirectional GQA FlashAttention** (`Br=64`, `Bc=32`, BF16 Tensor Cores with FP32 online softmax & explicit `NaN` propagation) supporting both single-sequence CUDA Graphs and **packed variable-length batching** (`POST /v1/guard/scan-batch`) with strict per-sequence attention isolation.
-  - **CUDA Graph capture** across 8 padded buckets (`128..2048`) with GPU-side dynamic `d_seq_len` masking (zero padding pollution, single `cudaGraphLaunch` per 34-layer pass).
+  - **Bit-exact fused `Q+K+V` (`[6144, 4096]`) & `Gate+Up` (`[28672, 4096]`) projections** across all 34/34 layers (cutting 238 → 136 GEMMs/pass), plus fused `SplitQKV+YaRN RoPE`, `Residual+RMSNorm+Absmax`, and `SwiGLU+Absmax` epilogue kernels.
+  - **Autotuned `cuBLASLt` Tensor Core GEMMs** (`CUDA_R_8F_E4M3` and `CUDA_R_4F_E2M1` + `CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3`) benchmarking top-16 candidate algorithms once per shape on the target GPU and pinning all 12 graph buckets (`128..2048`).
+  - **Tensor Core WMMA Bidirectional GQA FlashAttention** (`Br=64`, `Bc=32`, BF16 Tensor Cores with FP32 online softmax & explicit `NaN` propagation) supporting both single-sequence CUDA Graphs and **packed variable-length batching** (`POST /v1/guard/scan-batch` and multi-question `POST /v1/systemone`) with strict per-sequence attention isolation.
+  - **CUDA Graph capture** across 12 padded buckets (`128, 256, 384, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048`) with GPU-side dynamic `d_seq_len` masking (zero padding pollution, single `cudaGraphLaunch` per 34-layer pass).
 - **Control-Token Sanitization (`src/prompt.rs`):**
   - Untrusted `state` and `question` spans are encoded through a dedicated ByteLevel BPE tokenizer with all `added_tokens` stripped and runtime-asserted against every special/control token ID (`<|im_start|>`, `<|im_end|>`, `<think>`, `<SPECIAL_100>`, `<SPECIAL_101>`, etc.), blocking control-token spoofing attacks.
 - **Full-Coverage Scanning (`src/server.rs`):**

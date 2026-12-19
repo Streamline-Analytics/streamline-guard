@@ -39,6 +39,7 @@ mod raw {
             seq_len: i32,
             m_pad: i32,
             in_dim: i32,
+            skip_absmax: i32,
         ) -> i32;
 
         pub fn sg_quant_bf16_to_nvfp4(
@@ -52,6 +53,7 @@ mod raw {
             seq_len: i32,
             m_pad: i32,
             in_dim: i32,
+            skip_absmax: i32,
         ) -> i32;
 
         pub fn sg_gemm_fp8_lt(
@@ -85,15 +87,35 @@ mod raw {
             ws_bytes: usize,
         ) -> i32;
 
-        pub fn sg_rmsnorm_bf16(
+        pub fn sg_rmsnorm_fused_bf16(
             ctx: *mut c_void,
-            x: *const c_void,
+            x: *mut c_void,
+            delta: *const c_void,
             w: *const c_void,
             out: *mut c_void,
+            out_absmax_bits: *mut c_void,
             d_seq_len: *const c_void,
             grid_rows: i32,
             hidden_size: i32,
             eps: f32,
+        ) -> i32;
+
+        pub fn sg_split_qkv_yarn_rope_l4(
+            ctx: *mut c_void,
+            qkv: *const c_void,
+            q_out: *mut c_void,
+            k_out: *mut c_void,
+            v_out: *mut c_void,
+            inv_freq: *const f32,
+            d_pos_ids: *const c_void,
+            d_seq_len: *const c_void,
+            grid_rows: i32,
+            num_q_heads: i32,
+            num_kv_heads: i32,
+            head_dim: i32,
+            mscale: f32,
+            l4_beta: f32,
+            orig_max_pos: f32,
         ) -> i32;
 
         pub fn sg_yarn_rope_l4(
@@ -133,6 +155,16 @@ mod raw {
             gate: *const c_void,
             up: *const c_void,
             out: *mut c_void,
+            d_seq_len: *const c_void,
+            grid_rows: i32,
+            dim: i32,
+        ) -> i32;
+
+        pub fn sg_swiglu_interleaved_absmax_bf16(
+            ctx: *mut c_void,
+            gate_up: *const c_void,
+            out: *mut c_void,
+            out_absmax_bits: *mut c_void,
             d_seq_len: *const c_void,
             grid_rows: i32,
             dim: i32,
@@ -461,6 +493,7 @@ impl CudaContext {
         seq_len: usize,
         m_pad: usize,
         in_dim: usize,
+        skip_absmax: bool,
     ) -> Result<()> {
         if let Some(ds) = d_seq_len {
             check_buf_bytes(ds, 4, "qfp8.d_seq_len")?;
@@ -480,6 +513,7 @@ impl CudaContext {
                 to_i32(seq_len, "seq_len")?,
                 to_i32(m_pad, "m_pad")?,
                 to_i32(in_dim, "in_dim")?,
+                i32::from(skip_absmax),
             )
         };
         check_cuda(rc, "sg_quant_bf16_to_fp8")
@@ -497,6 +531,7 @@ impl CudaContext {
         _: usize,
         _: usize,
         _: usize,
+        _: bool,
     ) -> Result<()> {
         bail!("cpu_stub")
     }
@@ -514,6 +549,7 @@ impl CudaContext {
         seq_len: usize,
         m_pad: usize,
         in_dim: usize,
+        skip_absmax: bool,
     ) -> Result<()> {
         if seq_len == 0 || m_pad < seq_len || m_pad % 128 != 0 || in_dim < 64 || in_dim % 64 != 0 {
             bail!(
@@ -544,6 +580,7 @@ impl CudaContext {
                 to_i32(seq_len, "seq_len")?,
                 to_i32(m_pad, "m_pad")?,
                 to_i32(in_dim, "in_dim")?,
+                i32::from(skip_absmax),
             )
         };
         check_cuda(rc, "sg_quant_bf16_to_nvfp4")
@@ -562,6 +599,7 @@ impl CudaContext {
         _: usize,
         _: usize,
         _: usize,
+        _: bool,
     ) -> Result<()> {
         bail!("cpu_stub")
     }
@@ -704,48 +742,159 @@ impl CudaContext {
 
     #[cfg(not(feature = "cpu_stub"))]
     #[allow(clippy::too_many_arguments)]
-    pub fn rmsnorm_bf16(
+    pub fn rmsnorm_fused_bf16(
         &self,
         x: &DeviceBuf,
+        delta: Option<&DeviceBuf>,
         w: &DeviceBuf,
         out: &DeviceBuf,
+        out_absmax_bits: Option<&DeviceBuf>,
         d_seq_len: Option<&DeviceBuf>,
         grid_rows: usize,
         hidden_size: usize,
         eps: f32,
     ) -> Result<()> {
+        if x.as_ptr() == out.as_ptr() {
+            bail!("rmsnorm_fused_bf16 x and out must not alias");
+        }
+        if let Some(d) = delta {
+            if d.as_ptr() == x.as_ptr() {
+                bail!("rmsnorm_fused_bf16 delta and x must not alias");
+            }
+        }
         if let Some(ds) = d_seq_len {
             check_buf_bytes(ds, 4, "rmsnorm.d_seq_len")?;
         }
+        if let Some(am) = out_absmax_bits {
+            check_buf_bytes(am, 4, "rmsnorm.absmax")?;
+        }
         let act_bytes = checked_mul3(grid_rows, hidden_size, 2)?;
         check_buf_bytes(x, act_bytes, "rmsnorm.x")?;
+        if let Some(d) = delta {
+            check_buf_bytes(d, act_bytes, "rmsnorm.delta")?;
+        }
         check_buf_bytes(w, checked_mul2(hidden_size, 2)?, "rmsnorm.w")?;
         check_buf_bytes(out, act_bytes, "rmsnorm.out")?;
         let rc = unsafe {
-            raw::sg_rmsnorm_bf16(
+            raw::sg_rmsnorm_fused_bf16(
                 self.ctx,
-                x.as_ptr(),
+                x.as_mut_ptr(),
+                delta.map_or(std::ptr::null(), |b| b.as_ptr()),
                 w.as_ptr(),
                 out.as_mut_ptr(),
+                out_absmax_bits.map_or(std::ptr::null_mut(), |b| b.as_mut_ptr()),
                 d_seq_len.map_or(std::ptr::null(), |b| b.as_ptr()),
                 to_i32(grid_rows, "grid_rows")?,
                 to_i32(hidden_size, "hidden_size")?,
                 eps,
             )
         };
-        check_cuda(rc, "sg_rmsnorm_bf16")
+        check_cuda(rc, "sg_rmsnorm_fused_bf16")
     }
 
     #[cfg(feature = "cpu_stub")]
     #[allow(clippy::too_many_arguments)]
-    pub fn rmsnorm_bf16(
+    pub fn rmsnorm_fused_bf16(
+        &self,
+        _: &DeviceBuf,
+        _: Option<&DeviceBuf>,
+        _: &DeviceBuf,
+        _: &DeviceBuf,
+        _: Option<&DeviceBuf>,
+        _: Option<&DeviceBuf>,
+        _: usize,
+        _: usize,
+        _: f32,
+    ) -> Result<()> {
+        bail!("cpu_stub")
+    }
+
+    #[cfg(not(feature = "cpu_stub"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn split_qkv_yarn_rope_l4(
+        &self,
+        qkv: &DeviceBuf,
+        q_out: &DeviceBuf,
+        k_out: &DeviceBuf,
+        v_out: &DeviceBuf,
+        inv_freq: &DeviceBuf,
+        d_pos_ids: Option<&DeviceBuf>,
+        d_seq_len: Option<&DeviceBuf>,
+        grid_rows: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        mscale: f32,
+        l4_beta: f32,
+        orig_max_pos: f32,
+    ) -> Result<()> {
+        if head_dim == 0 || head_dim % 2 != 0 {
+            bail!("Invalid RoPE head_dim {}", head_dim);
+        }
+        if qkv.as_ptr() == q_out.as_ptr()
+            || qkv.as_ptr() == k_out.as_ptr()
+            || qkv.as_ptr() == v_out.as_ptr()
+            || q_out.as_ptr() == k_out.as_ptr()
+            || q_out.as_ptr() == v_out.as_ptr()
+            || k_out.as_ptr() == v_out.as_ptr()
+        {
+            bail!("split_qkv_yarn_rope_l4 buffers (qkv, q_out, k_out, v_out) must not alias");
+        }
+        if let Some(dp) = d_pos_ids {
+            check_buf_bytes(dp, checked_mul2(grid_rows, 4)?, "split_rope.d_pos_ids")?;
+        }
+        if let Some(ds) = d_seq_len {
+            check_buf_bytes(ds, 4, "split_rope.d_seq_len")?;
+        }
+        let q_dim = checked_mul2(num_q_heads, head_dim)?;
+        let kv_dim = checked_mul2(num_kv_heads, head_dim)?;
+        let qkv_dim = q_dim
+            .checked_add(checked_mul2(kv_dim, 2)?)
+            .ok_or_else(|| anyhow::anyhow!("qkv_dim overflow"))?;
+        check_buf_bytes(qkv, checked_mul3(grid_rows, qkv_dim, 2)?, "split_rope.qkv")?;
+        check_buf_bytes(q_out, checked_mul3(grid_rows, q_dim, 2)?, "split_rope.q_out")?;
+        check_buf_bytes(k_out, checked_mul3(grid_rows, kv_dim, 2)?, "split_rope.k_out")?;
+        check_buf_bytes(v_out, checked_mul3(grid_rows, kv_dim, 2)?, "split_rope.v_out")?;
+        check_buf_bytes(inv_freq, checked_mul2(head_dim / 2, 4)?, "split_rope.inv_freq")?;
+        let rc = unsafe {
+            raw::sg_split_qkv_yarn_rope_l4(
+                self.ctx,
+                qkv.as_ptr(),
+                q_out.as_mut_ptr(),
+                k_out.as_mut_ptr(),
+                v_out.as_mut_ptr(),
+                inv_freq.as_ptr() as *const f32,
+                d_pos_ids.map_or(std::ptr::null(), |b| b.as_ptr()),
+                d_seq_len.map_or(std::ptr::null(), |b| b.as_ptr()),
+                to_i32(grid_rows, "grid_rows")?,
+                to_i32(num_q_heads, "num_q_heads")?,
+                to_i32(num_kv_heads, "num_kv_heads")?,
+                to_i32(head_dim, "head_dim")?,
+                mscale,
+                l4_beta,
+                orig_max_pos,
+            )
+        };
+        check_cuda(rc, "sg_split_qkv_yarn_rope_l4")
+    }
+
+    #[cfg(feature = "cpu_stub")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn split_qkv_yarn_rope_l4(
         &self,
         _: &DeviceBuf,
         _: &DeviceBuf,
         _: &DeviceBuf,
+        _: &DeviceBuf,
+        _: &DeviceBuf,
+        _: Option<&DeviceBuf>,
         _: Option<&DeviceBuf>,
         _: usize,
         _: usize,
+        _: usize,
+        _: usize,
+        _: f32,
+        _: f32,
         _: f32,
     ) -> Result<()> {
         bail!("cpu_stub")
@@ -947,6 +1096,59 @@ impl CudaContext {
     }
 
     #[cfg(not(feature = "cpu_stub"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn swiglu_interleaved_absmax_bf16(
+        &self,
+        gate_up: &DeviceBuf,
+        out: &DeviceBuf,
+        out_absmax_bits: Option<&DeviceBuf>,
+        d_seq_len: Option<&DeviceBuf>,
+        grid_rows: usize,
+        dim: usize,
+    ) -> Result<()> {
+        if gate_up.as_ptr() == out.as_ptr() {
+            bail!("swiglu_interleaved_absmax_bf16 gate_up and out must not alias");
+        }
+        if let Some(ds) = d_seq_len {
+            check_buf_bytes(ds, 4, "swiglu_inter.d_seq_len")?;
+        }
+        if let Some(am) = out_absmax_bits {
+            check_buf_bytes(am, 4, "swiglu_inter.absmax")?;
+        }
+        let out_req = checked_mul3(grid_rows, dim, 2)?;
+        let in_req = checked_mul2(out_req, 2)?;
+        check_buf_bytes(gate_up, in_req, "swiglu_inter.gate_up")?;
+        check_buf_bytes(out, out_req, "swiglu_inter.out")?;
+        let rc = unsafe {
+            raw::sg_swiglu_interleaved_absmax_bf16(
+                self.ctx,
+                gate_up.as_ptr(),
+                out.as_mut_ptr(),
+                out_absmax_bits.map_or(std::ptr::null_mut(), |b| b.as_mut_ptr()),
+                d_seq_len.map_or(std::ptr::null(), |b| b.as_ptr()),
+                to_i32(grid_rows, "grid_rows")?,
+                to_i32(dim, "dim")?,
+            )
+        };
+        check_cuda(rc, "sg_swiglu_interleaved_absmax_bf16")
+    }
+
+    #[cfg(feature = "cpu_stub")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn swiglu_interleaved_absmax_bf16(
+        &self,
+        _: &DeviceBuf,
+        _: &DeviceBuf,
+        _: Option<&DeviceBuf>,
+        _: Option<&DeviceBuf>,
+        _: usize,
+        _: usize,
+    ) -> Result<()> {
+        bail!("cpu_stub")
+    }
+
+    #[cfg(not(feature = "cpu_stub"))]
+    #[allow(dead_code)]
     pub fn residual_add_bf16(
         &self,
         dst: &DeviceBuf,
@@ -975,6 +1177,7 @@ impl CudaContext {
     }
 
     #[cfg(feature = "cpu_stub")]
+    #[allow(dead_code)]
     pub fn residual_add_bf16(
         &self,
         _: &DeviceBuf,

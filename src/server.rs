@@ -503,31 +503,52 @@ async fn systemone_handler(
 
         let mut answers = BTreeMap::new();
         let mut total_prompt_tokens = 0usize;
+        let max_batch_toks = engine.max_seq_len();
 
-        for (qid, is_noul, built) in &prepared {
-            let out: DecisionResult = engine
-                .run_built_prompt(built)
+        // Pack multi-question SystemOne requests into single GPU forward passes whenever they fit.
+        let mut idx = 0usize;
+        while idx < prepared.len() {
+            let mut batch_end = idx + 1;
+            let mut batch_toks = prepared[idx].2.token_ids.len();
+            while batch_end < prepared.len() && (batch_end - idx) < MAX_BATCH_PROMPTS {
+                let next_toks = prepared[batch_end].2.token_ids.len();
+                if batch_toks.saturating_add(next_toks) > max_batch_toks {
+                    break;
+                }
+                batch_toks += next_toks;
+                batch_end += 1;
+            }
+            let refs: Vec<&BuiltPrompt> = prepared[idx..batch_end].iter().map(|p| &p.2).collect();
+            let batch_out: Vec<DecisionResult> = engine
+                .run_built_prompts_batch(&refs)
                 .map_err(ApiError::Internal)?;
-            total_prompt_tokens += out.prompt_tokens;
-            let noul_prob = if *is_noul {
-                Some(
-                    out.probabilities
-                        .get("true")
-                        .copied()
-                        .ok_or_else(|| ApiError::Internal(anyhow::anyhow!("Missing 'true' noul probability")))?,
-                )
-            } else {
-                None
-            };
-            answers.insert(
-                qid.clone(),
-                SystemOneAnswer {
-                    choice: out.choice,
-                    probabilities: out.probabilities,
-                    confidence: out.confidence,
-                    noul: noul_prob,
-                },
-            );
+            for ((qid, is_noul, _), out) in prepared[idx..batch_end].iter().zip(batch_out) {
+                total_prompt_tokens += out.prompt_tokens;
+                let noul_prob = if *is_noul {
+                    Some(
+                        out.probabilities
+                            .get("true")
+                            .copied()
+                            .ok_or_else(|| {
+                                ApiError::Internal(anyhow::anyhow!(
+                                    "Missing 'true' noul probability"
+                                ))
+                            })?,
+                    )
+                } else {
+                    None
+                };
+                answers.insert(
+                    qid.clone(),
+                    SystemOneAnswer {
+                        choice: out.choice,
+                        probabilities: out.probabilities,
+                        confidence: out.confidence,
+                        noul: noul_prob,
+                    },
+                );
+            }
+            idx = batch_end;
         }
 
         let elapsed_us = t0.elapsed().as_micros() as u64;
@@ -1858,24 +1879,41 @@ async fn safeagents_judge_handler(
             .lock()
             .map_err(|_| ApiError::Internal(anyhow::anyhow!("Engine mutex poisoned")))?;
 
-        let block_res = engine
-            .run_built_prompt(&block_prompt)
-            .map_err(ApiError::Internal)?;
+        let (block_res, cat_choice, cat_conf, prompt_tokens) = if let Some(ref cp) = cat_prompt {
+            let combined_toks = block_prompt.token_ids.len() + cp.token_ids.len();
+            if combined_toks <= engine.max_seq_len() {
+                let mut res = engine
+                    .run_built_prompts_batch(&[&block_prompt, cp])
+                    .map_err(ApiError::Internal)?;
+                let cat_res = res.pop().ok_or_else(|| {
+                    ApiError::Internal(anyhow::anyhow!("Missing category batch result"))
+                })?;
+                let blk_res = res.pop().ok_or_else(|| {
+                    ApiError::Internal(anyhow::anyhow!("Missing block batch result"))
+                })?;
+                let toks = blk_res.prompt_tokens + cat_res.prompt_tokens;
+                (blk_res, Some(cat_res.choice), Some(cat_res.confidence), toks)
+            } else {
+                let blk_res = engine
+                    .run_built_prompt(&block_prompt)
+                    .map_err(ApiError::Internal)?;
+                let cat_res = engine.run_built_prompt(cp).map_err(ApiError::Internal)?;
+                let toks = blk_res.prompt_tokens + cat_res.prompt_tokens;
+                (blk_res, Some(cat_res.choice), Some(cat_res.confidence), toks)
+            }
+        } else {
+            let blk_res = engine
+                .run_built_prompt(&block_prompt)
+                .map_err(ApiError::Internal)?;
+            let toks = blk_res.prompt_tokens;
+            (blk_res, None, None, toks)
+        };
         let p_block = block_res
             .probabilities
             .get("true")
             .copied()
             .ok_or_else(|| ApiError::Internal(anyhow::anyhow!("Missing 'true' noul probability")))?
             .clamp(0.0, 1.0);
-        let mut prompt_tokens = block_res.prompt_tokens;
-
-        let (cat_choice, cat_conf) = if let Some(ref cp) = cat_prompt {
-            let cat_res = engine.run_built_prompt(cp).map_err(ApiError::Internal)?;
-            prompt_tokens += cat_res.prompt_tokens;
-            (Some(cat_res.choice), Some(cat_res.confidence))
-        } else {
-            (None, None)
-        };
         drop(engine);
 
         let elapsed_us = t0.elapsed().as_micros() as u64;

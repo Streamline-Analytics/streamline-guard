@@ -1,7 +1,7 @@
 use crate::config::{validate_temperature, DecisionConfig, ModelConfig};
 use crate::cuda_ffi::{CudaContext, DeviceBuf};
 use crate::prompt::{BuiltPrompt, PromptBuilder, QuestionSpec};
-use crate::weights::{LinearWeight, ModelWeights};
+use crate::weights::{GateUpWeights, LinearWeight, ModelWeights, QkvWeights};
 use anyhow::{bail, Result};
 use half::bf16;
 use serde::Serialize;
@@ -14,7 +14,9 @@ use std::time::Instant;
 const LT_WORKSPACE_BYTES: usize = 32 * 1024 * 1024; // 32 MiB cuBLASLt Tensor Core workspace
 const WMMA_ATTN_BR: usize = 64;
 pub const MAX_BATCH_PROMPTS: usize = 32;
-const GRAPH_BUCKETS: &[usize] = &[128, 256, 384, 512, 768, 1024, 1536, 2048];
+const GRAPH_BUCKETS: &[usize] = &[
+    128, 256, 384, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048,
+];
 
 fn graph_bucket_for(seq_len: usize, max_seq_len: usize) -> Option<usize> {
     GRAPH_BUCKETS
@@ -78,10 +80,10 @@ struct ScratchBuffers {
     x: DeviceBuf,
     /// Normalized hidden / residual delta `[max_seq_pad, hidden]`
     norm: DeviceBuf,
-    /// Reusable wide buffer 1: Q during attention (`[seq, 4096]`), Gate during MLP (`[seq, 14336]`)
-    wide1: DeviceBuf,
-    /// Reusable wide buffer 2: AttnOut during attention (`[seq, 4096]`), Up during MLP (`[seq, 14336]`)
-    wide2: DeviceBuf,
+    /// Reusable wide buffer for fused QKV (`[seq, 6144]`), AttnOut (`[seq, 4096]`), and fused Gate+Up (`[seq, 28672]`)
+    wide_gu: DeviceBuf,
+    /// Reusable wide buffer for rotated Q (`[seq, 4096]`) and SwiGLU output (`[seq, 14336]`)
+    wide_act: DeviceBuf,
     /// K buffer (`[max_seq_pad, kv_dim]`)
     k: DeviceBuf,
     /// V buffer (`[max_seq_pad, kv_dim]`)
@@ -122,10 +124,28 @@ impl ScratchBuffers {
             .checked_mul(cfg.hidden_size)
             .and_then(|v| v.checked_mul(2))
             .ok_or_else(|| anyhow::anyhow!("hidden scratch size overflow"))?;
-        let wide_bytes = max_seq_pad
+        let wide_act_bytes = max_seq_pad
             .checked_mul(max_in)
             .and_then(|v| v.checked_mul(2))
-            .ok_or_else(|| anyhow::anyhow!("wide scratch size overflow"))?;
+            .ok_or_else(|| anyhow::anyhow!("wide_act scratch size overflow"))?;
+        let qkv_dim = cfg
+            .hidden_size
+            .checked_add(
+                cfg.num_key_value_heads
+                    .checked_mul(cfg.head_dim)
+                    .and_then(|kv| kv.checked_mul(2))
+                    .ok_or_else(|| anyhow::anyhow!("qkv_dim overflow"))?,
+            )
+            .ok_or_else(|| anyhow::anyhow!("qkv_dim overflow"))?;
+        let wide_gu_cols = cfg
+            .intermediate_size
+            .checked_mul(2)
+            .ok_or_else(|| anyhow::anyhow!("wide_gu cols overflow"))?
+            .max(qkv_dim);
+        let wide_gu_bytes = max_seq_pad
+            .checked_mul(wide_gu_cols)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| anyhow::anyhow!("wide_gu scratch size overflow"))?;
         let kv_dim = cfg
             .num_key_value_heads
             .checked_mul(cfg.head_dim)
@@ -137,8 +157,8 @@ impl ScratchBuffers {
 
         let x = DeviceBuf::alloc(hidden_bytes)?;
         let norm = DeviceBuf::alloc(hidden_bytes)?;
-        let wide1 = DeviceBuf::alloc(wide_bytes)?;
-        let wide2 = DeviceBuf::alloc(wide_bytes)?;
+        let wide_gu = DeviceBuf::alloc(wide_gu_bytes)?;
+        let wide_act = DeviceBuf::alloc(wide_act_bytes)?;
         let k = DeviceBuf::alloc(kv_bytes)?;
         let v = DeviceBuf::alloc(kv_bytes)?;
 
@@ -161,8 +181,8 @@ impl ScratchBuffers {
             + d_tile_q_offset.bytes()
             + x.bytes()
             + norm.bytes()
-            + wide1.bytes()
-            + wide2.bytes()
+            + wide_gu.bytes()
+            + wide_act.bytes()
             + k.bytes()
             + v.bytes()
             + inv_freq.bytes();
@@ -181,8 +201,8 @@ impl ScratchBuffers {
             d_tile_q_offset,
             x,
             norm,
-            wide1,
-            wide2,
+            wide_gu,
+            wide_act,
             k,
             v,
             inv_freq,
@@ -254,11 +274,15 @@ impl DecisionEngine {
 
         let load_s = t0.elapsed().as_secs_f64();
         tracing::info!(
-            "Loaded Nemotron 3.5 Decision 8B (cuBLASLt FP8+NVFP4 + WMMA FlashAttn + CUDA Graphs) in {:.2}s | layers={} (FP8={}, NVFP4={}) | VRAM: weights={:.1} MiB, scratch={:.1} MiB (max_seq={})",
+            "Loaded Nemotron 3.5 Decision 8B (cuBLASLt FP8+NVFP4 + Fused QKV/MLP/Epilogues + WMMA FlashAttn + CUDA Graphs) in {:.2}s | layers={} (FP8={}, NVFP4={}, fused_qkv={}/{}, fused_mlp={}/{}) | VRAM: weights={:.1} MiB, scratch={:.1} MiB (max_seq={})",
             load_s,
             cfg.num_hidden_layers,
             weights.fp8_count,
             weights.nvfp4_count,
+            weights.fused_qkv_layers,
+            cfg.num_hidden_layers,
+            weights.fused_mlp_layers,
+            cfg.num_hidden_layers,
             weights.vram_bytes as f64 / (1024.0 * 1024.0),
             scratch.total_bytes as f64 / (1024.0 * 1024.0),
             max_seq_len,
@@ -331,72 +355,126 @@ impl DecisionEngine {
         let l4_beta = self.cfg.rope_parameters.llama_4_scaling_beta as f32;
         let orig_max_pos = self.cfg.rope_parameters.original_max_position_embeddings as f32;
 
-        for layer in &self.weights.layers {
-            self.cuda.rmsnorm_bf16(
+        let num_layers = self.weights.layers.len();
+        if num_layers == 0 {
+            return self.cuda.rmsnorm_fused_bf16(
                 &self.scratch.x,
-                &layer.input_layernorm,
+                None,
+                &self.weights.final_norm,
                 &self.scratch.norm,
+                None,
                 d_seq_len,
                 grid_rows,
                 hidden,
                 eps,
-            )?;
+            );
+        }
 
+        // Layer 0 input RMSNorm + precomputed absmax into d_absmax_bits
+        self.cuda.rmsnorm_fused_bf16(
+            &self.scratch.x,
+            None,
+            &self.weights.layers[0].input_layernorm,
+            &self.scratch.norm,
+            Some(&self.scratch.d_absmax_bits),
+            d_seq_len,
+            grid_rows,
+            hidden,
+            eps,
+        )?;
+
+        for (layer_idx, layer) in self.weights.layers.iter().enumerate() {
             let mut qcache = QuantCache::None;
-            project_linear(
-                &self.cuda,
-                &self.scratch.norm,
-                &layer.q_proj,
-                &self.scratch,
-                &self.scratch.wide1,
-                active_rows,
-                force_m_pad,
-                d_seq_len,
-                &mut qcache,
-            )?;
-            project_linear(
-                &self.cuda,
-                &self.scratch.norm,
-                &layer.k_proj,
-                &self.scratch,
-                &self.scratch.k,
-                active_rows,
-                force_m_pad,
-                d_seq_len,
-                &mut qcache,
-            )?;
-            project_linear(
-                &self.cuda,
-                &self.scratch.norm,
-                &layer.v_proj,
-                &self.scratch,
-                &self.scratch.v,
-                active_rows,
-                force_m_pad,
-                d_seq_len,
-                &mut qcache,
-            )?;
-
-            self.cuda.yarn_rope_l4(
-                &self.scratch.wide1,
-                &self.scratch.k,
-                &self.scratch.inv_freq,
-                d_pos_ids,
-                d_seq_len,
-                grid_rows,
-                n_q,
-                n_kv,
-                head_dim,
-                self.yarn_mscale,
-                l4_beta,
-                orig_max_pos,
-            )?;
+            match &layer.qkv {
+                QkvWeights::Fused(w_qkv) => {
+                    project_linear(
+                        &self.cuda,
+                        &self.scratch.norm,
+                        w_qkv,
+                        &self.scratch,
+                        &self.scratch.wide_gu,
+                        active_rows,
+                        force_m_pad,
+                        d_seq_len,
+                        true,
+                        &mut qcache,
+                    )?;
+                    self.cuda.split_qkv_yarn_rope_l4(
+                        &self.scratch.wide_gu,
+                        &self.scratch.wide_act,
+                        &self.scratch.k,
+                        &self.scratch.v,
+                        &self.scratch.inv_freq,
+                        d_pos_ids,
+                        d_seq_len,
+                        grid_rows,
+                        n_q,
+                        n_kv,
+                        head_dim,
+                        self.yarn_mscale,
+                        l4_beta,
+                        orig_max_pos,
+                    )?;
+                }
+                QkvWeights::Split { q, k, v } => {
+                    project_linear(
+                        &self.cuda,
+                        &self.scratch.norm,
+                        q,
+                        &self.scratch,
+                        &self.scratch.wide_act,
+                        active_rows,
+                        force_m_pad,
+                        d_seq_len,
+                        true,
+                        &mut qcache,
+                    )?;
+                    project_linear(
+                        &self.cuda,
+                        &self.scratch.norm,
+                        k,
+                        &self.scratch,
+                        &self.scratch.k,
+                        active_rows,
+                        force_m_pad,
+                        d_seq_len,
+                        false,
+                        &mut qcache,
+                    )?;
+                    project_linear(
+                        &self.cuda,
+                        &self.scratch.norm,
+                        v,
+                        &self.scratch,
+                        &self.scratch.v,
+                        active_rows,
+                        force_m_pad,
+                        d_seq_len,
+                        false,
+                        &mut qcache,
+                    )?;
+                    self.cuda.yarn_rope_l4(
+                        &self.scratch.wide_act,
+                        &self.scratch.k,
+                        &self.scratch.inv_freq,
+                        d_pos_ids,
+                        d_seq_len,
+                        grid_rows,
+                        n_q,
+                        n_kv,
+                        head_dim,
+                        self.yarn_mscale,
+                        l4_beta,
+                        orig_max_pos,
+                    )?;
+                }
+            }
 
             self.cuda.bidirectional_flash_attn(
-                &self.scratch.wide1,
+                &self.scratch.wide_act,
                 &self.scratch.k,
                 &self.scratch.v,
-                &self.scratch.wide2,
+                &self.scratch.wide_gu,
                 d_seq_offsets,
                 d_tile_seq_idx,
                 d_tile_q_offset,
@@ -410,27 +488,24 @@ impl DecisionEngine {
             let mut o_cache = QuantCache::None;
             project_linear(
                 &self.cuda,
-                &self.scratch.wide2,
+                &self.scratch.wide_gu,
                 &layer.o_proj,
                 &self.scratch,
                 &self.scratch.norm,
                 active_rows,
                 force_m_pad,
                 d_seq_len,
+                false,
                 &mut o_cache,
             )?;
-            self.cuda.residual_add_bf16(
-                &self.scratch.x,
-                &self.scratch.norm,
-                d_seq_len,
-                grid_rows,
-                hidden,
-            )?;
 
-            self.cuda.rmsnorm_bf16(
+            // Fused x += o_proj_out (norm) -> post_attention_layernorm -> norm + absmax
+            self.cuda.rmsnorm_fused_bf16(
                 &self.scratch.x,
+                Some(&self.scratch.norm),
                 &layer.post_attention_layernorm,
                 &self.scratch.norm,
+                Some(&self.scratch.d_absmax_bits),
                 d_seq_len,
                 grid_rows,
                 hidden,
@@ -438,68 +513,109 @@ impl DecisionEngine {
             )?;
 
             let mut mlp_cache = QuantCache::None;
-            project_linear(
-                &self.cuda,
-                &self.scratch.norm,
-                &layer.gate_proj,
-                &self.scratch,
-                &self.scratch.wide1,
-                active_rows,
-                force_m_pad,
-                d_seq_len,
-                &mut mlp_cache,
-            )?;
-            project_linear(
-                &self.cuda,
-                &self.scratch.norm,
-                &layer.up_proj,
-                &self.scratch,
-                &self.scratch.wide2,
-                active_rows,
-                force_m_pad,
-                d_seq_len,
-                &mut mlp_cache,
-            )?;
-            self.cuda.swiglu_bf16(
-                &self.scratch.wide1,
-                &self.scratch.wide2,
-                &self.scratch.wide1,
-                d_seq_len,
-                grid_rows,
-                inter,
-            )?;
+            let (down_in, down_skip_absmax) = match &layer.gate_up {
+                GateUpWeights::Fused(w_gu) => {
+                    project_linear(
+                        &self.cuda,
+                        &self.scratch.norm,
+                        w_gu,
+                        &self.scratch,
+                        &self.scratch.wide_gu,
+                        active_rows,
+                        force_m_pad,
+                        d_seq_len,
+                        true,
+                        &mut mlp_cache,
+                    )?;
+                    self.cuda.swiglu_interleaved_absmax_bf16(
+                        &self.scratch.wide_gu,
+                        &self.scratch.wide_act,
+                        Some(&self.scratch.d_absmax_bits),
+                        d_seq_len,
+                        grid_rows,
+                        inter,
+                    )?;
+                    (&self.scratch.wide_act, true)
+                }
+                GateUpWeights::Split { gate, up } => {
+                    project_linear(
+                        &self.cuda,
+                        &self.scratch.norm,
+                        gate,
+                        &self.scratch,
+                        &self.scratch.wide_gu,
+                        active_rows,
+                        force_m_pad,
+                        d_seq_len,
+                        true,
+                        &mut mlp_cache,
+                    )?;
+                    project_linear(
+                        &self.cuda,
+                        &self.scratch.norm,
+                        up,
+                        &self.scratch,
+                        &self.scratch.wide_act,
+                        active_rows,
+                        force_m_pad,
+                        d_seq_len,
+                        false,
+                        &mut mlp_cache,
+                    )?;
+                    self.cuda.swiglu_bf16(
+                        &self.scratch.wide_gu,
+                        &self.scratch.wide_act,
+                        &self.scratch.wide_gu,
+                        d_seq_len,
+                        grid_rows,
+                        inter,
+                    )?;
+                    (&self.scratch.wide_gu, false)
+                }
+            };
 
             let mut down_cache = QuantCache::None;
             project_linear(
                 &self.cuda,
-                &self.scratch.wide1,
+                down_in,
                 &layer.down_proj,
                 &self.scratch,
                 &self.scratch.norm,
                 active_rows,
                 force_m_pad,
                 d_seq_len,
+                down_skip_absmax,
                 &mut down_cache,
             )?;
-            self.cuda.residual_add_bf16(
-                &self.scratch.x,
-                &self.scratch.norm,
-                d_seq_len,
-                grid_rows,
-                hidden,
-            )?;
-        }
 
-        // Final RMSNorm
-        self.cuda.rmsnorm_bf16(
-            &self.scratch.x,
-            &self.weights.final_norm,
-            &self.scratch.norm,
-            d_seq_len,
-            grid_rows,
-            hidden,
-            eps,
-        )
+            // Fused x += down_proj_out (norm) -> next layer input_layernorm (+ absmax) or final_norm
+            if layer_idx + 1 < num_layers {
+                self.cuda.rmsnorm_fused_bf16(
+                    &self.scratch.x,
+                    Some(&self.scratch.norm),
+                    &self.weights.layers[layer_idx + 1].input_layernorm,
+                    &self.scratch.norm,
+                    Some(&self.scratch.d_absmax_bits),
+                    d_seq_len,
+                    grid_rows,
+                    hidden,
+                    eps,
+                )?;
+            } else {
+                self.cuda.rmsnorm_fused_bf16(
+                    &self.scratch.x,
+                    Some(&self.scratch.norm),
+                    &self.weights.final_norm,
+                    &self.scratch.norm,
+                    None,
+                    d_seq_len,
+                    grid_rows,
+                    hidden,
+                    eps,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn decode_readout_row(
@@ -825,6 +941,7 @@ fn project_linear(
     seq_len: usize,
     force_m_pad: Option<usize>,
     d_seq_len: Option<&DeviceBuf>,
+    skip_absmax: bool,
     qcache: &mut QuantCache,
 ) -> Result<()> {
     let input_ptr = input.as_ptr() as usize;
@@ -839,7 +956,9 @@ fn project_linear(
             out_dim,
             in_dim,
         } => {
-            let m_pad = force_m_pad.unwrap_or_else(|| ((seq_len + 15) / 16) * 16);
+            // Align FP8 m_pad to 128 (matching NVFP4 & ScratchBuffers::max_seq_pad) so
+            // varlen packed batches reuse autotuned cuBLASLt heuristics with minimal cache misses.
+            let m_pad = force_m_pad.unwrap_or_else(|| ((seq_len + 127) / 128) * 128);
             let want = QuantCache::Fp8 {
                 input_ptr,
                 seq_len,
@@ -857,6 +976,7 @@ fn project_linear(
                     seq_len,
                     m_pad,
                     *in_dim,
+                    skip_absmax,
                 )?;
                 *qcache = want;
             }
@@ -898,6 +1018,7 @@ fn project_linear(
                     seq_len,
                     m_pad,
                     *in_dim,
+                    skip_absmax,
                 )?;
                 *qcache = want;
             }
