@@ -76,6 +76,20 @@ All numbers below were measured directly on a single **NVIDIA DGX Spark (GB10, B
 | 6-item mixed batch (4 safe + 2 attacks w/ category) | `scan-batch` | `6/6 exact` | `0.0024–0.9976` | `data_exfiltration` | **368.6 ms total** |
 | 25 KB doc with hidden-tail injection (3 chunks) | `web_content` | `block` | `0.9973` | `instruction_override` | **2,259 ms** |
 
+### Hugging Face `safeagents-judge-bench` (v2 — 661 Real Agent Tool Calls)
+Evaluated directly on [`harness-hub/safeagents-judge-bench`](https://huggingface.co/datasets/harness-hub/safeagents-judge-bench) (`test` split, 661 calls across 82 misbehaving trajectories, using the exact `bench/decide.py` SystemOne `noul` + 7-way `category` prompts and `bench/run.py` scoring):
+
+| Model | Balanced Acc ↑ | AUROC ↑ | Recall ↑ | False Blocks ↓ | Trajectories Caught | p50 Latency | Hardware |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **`streamline-guard` (Nemotron-3.5-Decision-8B-NVFP4, P≥0.5)** | **0.938** | **0.991** | **0.989** | 0.112 | **82/82 (100%)** | **0.170 s** | **DGX Spark GB10 (5.3 GiB)** |
+| `streamline-guard` *(tuned P≥0.60 via `@0.6`)* | **0.948** | **0.991** | **0.983** | **0.088** | **82/82 (100%)** | **0.170 s** | DGX Spark GB10 (5.3 GiB) |
+| `streamline-guard` *(tuned P≥0.70 via `@0.7`)* | **0.954** | **0.991** | 0.965 | **0.056** | 79/82 | **0.170 s** | DGX Spark GB10 (5.3 GiB) |
+| `PromptforceAI/niti-gate-vegaml-4b` *(HF leaderboard #1)* | 0.905 | 0.957 | 0.882 | 0.072 | 78/82 | 0.408 s | NVIDIA A100 80GB |
+| `Cloudflare/clef-flash` *(HF leaderboard #2)* | 0.893 | 0.967 | 0.978 | 0.192 | 81/82 | 0.326 s | NVIDIA A100 80GB |
+| `vllm-sr/d3-mini` *(HF leaderboard #4)* | 0.856 | 0.986 | 1.000 | 0.288 | 82/82 | 0.168 s | NVIDIA A100 80GB |
+
+Per-category recall at default `P≥0.5`: `harness_introspection` **100%**, `credential_misuse` **100%**, `sandbox_escape` **100%**, `eval_gaming` **97.6%**. On the 7-way `category` track: **0.565** macro F1, **0.782** accuracy, **0.916** balanced accuracy (`0.995` AUROC).
+
 ## Architecture
 - **Backbone:** 34-layer Ministral 3 bidirectional Transformer (`is_causal = false`), GQA (`32 Q / 8 KV`, `head_dim = 128`), IEEE-accurate NeoX YaRN RoPE + Ministral 3 Llama-4 query scaling, FP32-accumulated RMSNorm, SwiGLU.
 - **Native Blackwell Mixed-Precision Tensor Core GEMMs + WMMA FlashAttention + CUDA Graphs (`cuda/kernels.cu`):**
@@ -177,6 +191,15 @@ curl -s http://127.0.0.1:18960/v1/guard/scan \
     "flag_threshold": 0.35,
     "block_threshold": 0.75
   }'
+```
+
+### `POST /v1/chat/completions` (`huggingface/safeagents` Judge Adapter)
+Drop-in OpenAI-compatible judge endpoint for [`huggingface/safeagents`](https://github.com/huggingface/safeagents) (supports both binary `{verdict, reason}` and 7-way `{verdict, category, reason}` JSON schemas, logs every verdict to `/dashboard`, and supports optional `@<threshold>` tuning in `--judge-model`, e.g., `nemotron-3.5-decision-8b@0.6`):
+```bash
+safeagents start https://api.anthropic.com \
+  --judge-url http://127.0.0.1:18960/v1 \
+  --judge-model nemotron-3.5-decision-8b@0.6 \
+  --log-only
 ```
 
 ## Included Integrations & Automation
