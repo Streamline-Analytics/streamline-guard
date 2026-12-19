@@ -82,9 +82,20 @@ def http_json(
         data = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        raw = resp.read().decode("utf-8")
-        return json.loads(raw) if raw else None
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw else None
+    except urllib.error.HTTPError as e:
+        # Some external GitHub orgs reject another repository's installation GITHUB_TOKEN with 403;
+        # fall back to an unauthenticated public GET for read-only upstream checks.
+        if e.code == 403 and method == "GET" and "Authorization" in headers:
+            anon_headers = {k: v for k, v in headers.items() if k != "Authorization"}
+            anon_req = urllib.request.Request(url, headers=anon_headers, method="GET")
+            with urllib.request.urlopen(anon_req, timeout=20) as resp:
+                raw = resp.read().decode("utf-8")
+                return json.loads(raw) if raw else None
+        raise
 
 
 def fetch_source(src: dict[str, str], gh_token: str | None) -> dict[str, str]:
