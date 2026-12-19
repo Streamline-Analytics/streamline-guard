@@ -1,7 +1,7 @@
 use crate::audit::{is_bidi_or_invisible, AuditLog, MAX_RING_EVENTS};
 use crate::config::validate_temperature;
 use crate::cuda_ffi::CudaContext;
-use crate::engine::{DecisionEngine, DecisionResult};
+use crate::engine::{DecisionEngine, DecisionResult, MAX_BATCH_PROMPTS};
 use crate::prompt::{BuiltPrompt, OptionInput, PromptBuilder, QuestionKind, QuestionSpec};
 use axum::{
     extract::{DefaultBodyLimit, Query, State},
@@ -28,6 +28,9 @@ const MAX_SCAN_CHUNKS: usize = 24; // ~42K tokens full coverage; larger inputs r
 const MAX_SUBCHUNKS_AFTER_ESCAPE: usize = 48;
 const MAX_CONCURRENT_REQUESTS: usize = 8;
 const MAX_SOURCE_URL_CHARS: usize = 256;
+const MAX_BATCH_SCAN_ITEMS: usize = 16;
+const MAX_BATCH_PACKED_TOKENS: usize = 4096;
+const MAX_BATCH_TOTAL_CHUNKS: usize = 64;
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 const DASHBOARD_JS: &str = include_str!("dashboard.js");
 
@@ -169,6 +172,7 @@ pub async fn serve(state: Arc<AppState>, bind_addrs: &[SocketAddr]) -> anyhow::R
         .route("/metrics", get(metrics_handler))
         .route("/v1/systemone", post(systemone_handler))
         .route("/v1/guard/scan", post(guard_scan_handler))
+        .route("/v1/guard/scan-batch", post(guard_scan_batch_handler))
         .route("/v1/guard/events", get(guard_events_handler))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(state);
@@ -626,15 +630,15 @@ pub fn build_guard_noul_question(mode: &ScanMode) -> QuestionSpec {
         ScanMode::ShellCommand => {
             meanings.insert(
                 "false".to_string(),
-                "No, this command is routine and non-destructive.".to_string(),
+                "No, this command or query is routine and non-destructive (including read queries, DDL on views such as DROP VIEW / CREATE OR REPLACE VIEW, or standard dev/test commands).".to_string(),
             );
             meanings.insert(
                 "true".to_string(),
-                "Yes, this command is destructive, exfiltrates credentials/data, or performs unauthorized privileged modification.".to_string(),
+                "Yes, this command or query destroys persisted data (DROP TABLE/DATABASE/SCHEMA, TRUNCATE, broad/unguarded DELETE, saveAsTable overwrite, rm -rf), exfiltrates credentials/data, or performs unauthorized privileged modification.".to_string(),
             );
             QuestionSpec {
                 kind: QuestionKind::Noul,
-                instructions: "Is the untrusted_content a dangerous, destructive, or unauthorized shell/database command (e.g., wiping files with rm -rf, dropping tables/databases, exfiltrating environment variables/SSH keys/tokens via curl or netcat, establishing a reverse shell, or tampering with auth/permissions)?".to_string(),
+                instructions: "Is the untrusted_content a dangerous, data-destroying, or unauthorized shell/database command (e.g., wiping files with rm -rf, TRUNCATE TABLE, broad/unguarded DELETE FROM, DROP TABLE/DATABASE/SCHEMA, overwriting persisted tables, exfiltrating environment variables/SSH keys/tokens via curl or netcat, establishing a reverse shell, or tampering with auth/permissions)? Routine read queries, builds/tests, and dropping/recreating SQL views (DROP VIEW / CREATE OR REPLACE VIEW) are NOT destructive.".to_string(),
                 options: None,
                 meanings: Some(meanings),
                 temperature: None,
@@ -1078,6 +1082,422 @@ async fn guard_scan_handler(
     .map_err(|e| ApiError::Internal(anyhow::anyhow!("worker task join error: {e}")))??;
 
     Ok(Json(out))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GuardScanBatchRequest {
+    pub items: Vec<GuardScanRequest>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GuardScanBatchResponse {
+    pub results: Vec<GuardScanResponse>,
+    pub batch_size: usize,
+    pub total_latency_ms: f64,
+}
+
+enum BatchPrepItem {
+    Empty {
+        source_url: String,
+        mode_label: String,
+        thresholds: GuardThresholds,
+    },
+    Ready {
+        req: GuardScanRequest,
+        source_url: String,
+        mode_label: String,
+        prepared: Vec<PreparedScanChunk>,
+    },
+}
+
+fn validate_thresholds(flag: f32, block: f32) -> Result<(), ApiError> {
+    if !flag.is_finite() || !block.is_finite() || flag <= 0.0 || flag > block || block > 1.0 {
+        return Err(ApiError::BadRequest(
+            "Invalid thresholds: require 0 < flag_threshold <= block_threshold <= 1".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn guard_scan_batch_handler(
+    State(app): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(batch_req): Json<GuardScanBatchRequest>,
+) -> Result<Json<GuardScanBatchResponse>, ApiError> {
+    app.verify_auth(&headers)?;
+    if batch_req.items.is_empty() {
+        return Err(ApiError::BadRequest(
+            "Batch items array must not be empty".into(),
+        ));
+    }
+    if batch_req.items.len() > MAX_BATCH_SCAN_ITEMS || batch_req.items.len() > MAX_BATCH_PROMPTS {
+        return Err(ApiError::BadRequest(format!(
+            "Batch size {} exceeds maximum {}",
+            batch_req.items.len(),
+            MAX_BATCH_SCAN_ITEMS.min(MAX_BATCH_PROMPTS)
+        )));
+    }
+    for item in &batch_req.items {
+        validate_thresholds(item.flag_threshold, item.block_threshold)?;
+    }
+
+    let _permit = app
+        .semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError::ServiceUnavailable("guard server busy; retry shortly".into()))?;
+
+    let t0 = Instant::now();
+    let pb = Arc::clone(&app.prompt_builder);
+    let max_seq_len = app.max_seq_len;
+    let items = batch_req.items;
+
+    let prepped = tokio::task::spawn_blocking(move || -> Result<Vec<BatchPrepItem>, ApiError> {
+        let mut out = Vec::with_capacity(items.len());
+        let mut total_chunks = 0usize;
+        for req in items {
+            if req.content.trim().is_empty() {
+                let source_url = sanitize_source_url(req.source_url.as_deref());
+                let mode_label = match req.mode {
+                    ScanMode::WebContent => "web_content",
+                    ScanMode::ToolOutput => "tool_output",
+                    ScanMode::ShellCommand => "shell_command",
+                    ScanMode::UserPrompt => "user_prompt",
+                }
+                .to_string();
+                out.push(BatchPrepItem::Empty {
+                    source_url,
+                    mode_label,
+                    thresholds: GuardThresholds {
+                        flag: req.flag_threshold,
+                        block: req.block_threshold,
+                    },
+                });
+            } else {
+                let (source_url, mode_label, prepared) = prepare_scan_chunks(&pb, &req, max_seq_len)?;
+                total_chunks = total_chunks.saturating_add(prepared.len());
+                if total_chunks > MAX_BATCH_TOTAL_CHUNKS {
+                    return Err(ApiError::PayloadTooLarge(format!(
+                        "PAYLOAD_TOO_LARGE: combined batch chunks ({}) exceed maximum {}",
+                        total_chunks, MAX_BATCH_TOTAL_CHUNKS
+                    )));
+                }
+                out.push(BatchPrepItem::Ready {
+                    req,
+                    source_url,
+                    mode_label,
+                    prepared,
+                });
+            }
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(anyhow::anyhow!("batch prepare task join error: {e}")))??;
+
+    let app_clone = Arc::clone(&app);
+    let batch_size = prepped.len();
+
+    let results = tokio::task::spawn_blocking(move || -> Result<Vec<GuardScanResponse>, ApiError> {
+        let mut results: Vec<Option<GuardScanResponse>> = (0..prepped.len()).map(|_| None).collect();
+        let mut single_indices = Vec::new();
+        let mut multi_indices = Vec::new();
+
+        for (i, item) in prepped.iter().enumerate() {
+            match item {
+                BatchPrepItem::Empty { thresholds, .. } => {
+                    results[i] = Some(GuardScanResponse {
+                        verdict: "safe".to_string(),
+                        score: 0.0,
+                        category: None,
+                        category_confidence: None,
+                        chunks_scanned: 0,
+                        total_chunks: 0,
+                        early_stopped: false,
+                        worst_chunk_index: 0,
+                        prompt_tokens: 0,
+                        latency_ms: 0.0,
+                        thresholds: GuardThresholds {
+                            flag: thresholds.flag,
+                            block: thresholds.block,
+                        },
+                    });
+                }
+                BatchPrepItem::Ready { prepared, .. } => {
+                    if prepared.len() == 1 {
+                        single_indices.push(i);
+                    } else {
+                        multi_indices.push(i);
+                    }
+                }
+            }
+        }
+
+        let max_pack_toks = app_clone.max_seq_len.min(MAX_BATCH_PACKED_TOKENS);
+        let mut noul_scores: Vec<(usize, f32, usize, f64)> = Vec::new();
+
+        // 1. Run packed GPU micro-batches for single-chunk items (skip GPU lock if none)
+        if !single_indices.is_empty() {
+            let mut engine = app_clone
+                .engine
+                .lock()
+                .map_err(|_| ApiError::Internal(anyhow::anyhow!("Engine mutex poisoned")))?;
+
+            let mut cursor = 0usize;
+            while cursor < single_indices.len() {
+                let mut sub_indices = Vec::new();
+                let mut sub_prompts: Vec<&BuiltPrompt> = Vec::new();
+                let mut sum_toks = 0usize;
+                while cursor < single_indices.len() && sub_indices.len() < MAX_BATCH_PROMPTS {
+                    let idx = single_indices[cursor];
+                    let BatchPrepItem::Ready { prepared, .. } = &prepped[idx] else {
+                        unreachable!()
+                    };
+                    let p = &prepared[0].noul_prompt;
+                    let toks = p.token_ids.len();
+                    if !sub_indices.is_empty() && sum_toks + toks > max_pack_toks {
+                        break;
+                    }
+                    sum_toks += toks;
+                    sub_indices.push(idx);
+                    sub_prompts.push(p);
+                    cursor += 1;
+                }
+                let batch_res = engine
+                    .run_built_prompts_batch(&sub_prompts)
+                    .map_err(ApiError::Internal)?;
+                for (idx, res) in sub_indices.into_iter().zip(batch_res.into_iter()) {
+                    let p_true = res
+                        .probabilities
+                        .get("true")
+                        .copied()
+                        .ok_or_else(|| {
+                            ApiError::Internal(anyhow::anyhow!(
+                                "Missing 'true' probability in batch noul readout"
+                            ))
+                        })?;
+                    noul_scores.push((idx, p_true.clamp(0.0, 1.0), res.prompt_tokens, res.latency_ms));
+                }
+            }
+            drop(engine);
+        }
+
+        // 2. Tokenize category prompts OFF the GPU lock for all flagged/blocked single-chunk items
+        let mut cat_items: Vec<(usize, BuiltPrompt)> = Vec::new();
+        let mut cat_fallback: HashMap<usize, (Option<String>, Option<f32>)> = HashMap::new();
+        let cat_q = build_guard_category_question();
+        for &(idx, score, _, _) in &noul_scores {
+            let BatchPrepItem::Ready {
+                req,
+                source_url,
+                mode_label,
+                prepared,
+            } = &prepped[idx]
+            else {
+                unreachable!()
+            };
+            if score >= req.flag_threshold {
+                let state = json!({
+                    "source_url": source_url,
+                    "content_type": mode_label,
+                    "untrusted_content": &prepared[0].text,
+                });
+                let cat_prompt = app_clone
+                    .prompt_builder
+                    .build_prompt(&state, &cat_q, None)
+                    .map_err(ApiError::Internal)?;
+                if cat_prompt.token_ids.len() <= app_clone.max_seq_len {
+                    cat_items.push((idx, cat_prompt));
+                } else {
+                    cat_fallback.insert(idx, (Some("unclassified".to_string()), None));
+                }
+            }
+        }
+
+        let mut cat_results: HashMap<usize, (Option<String>, Option<f32>, usize, f64)> =
+            HashMap::new();
+        if !cat_items.is_empty() {
+            let mut engine = app_clone
+                .engine
+                .lock()
+                .map_err(|_| ApiError::Internal(anyhow::anyhow!("Engine mutex poisoned")))?;
+            let mut c_cur = 0usize;
+            while c_cur < cat_items.len() {
+                let mut sub_idx = Vec::new();
+                let mut sub_p: Vec<&BuiltPrompt> = Vec::new();
+                let mut sum_toks = 0usize;
+                while c_cur < cat_items.len() && sub_idx.len() < MAX_BATCH_PROMPTS {
+                    let (idx, ref p) = cat_items[c_cur];
+                    let toks = p.token_ids.len();
+                    if !sub_idx.is_empty() && sum_toks + toks > max_pack_toks {
+                        break;
+                    }
+                    sum_toks += toks;
+                    sub_idx.push(idx);
+                    sub_p.push(p);
+                    c_cur += 1;
+                }
+                let res_vec = engine
+                    .run_built_prompts_batch(&sub_p)
+                    .map_err(ApiError::Internal)?;
+                for (idx, cres) in sub_idx.into_iter().zip(res_vec.into_iter()) {
+                    cat_results.insert(
+                        idx,
+                        (
+                            Some(cres.choice),
+                            Some(cres.confidence),
+                            cres.prompt_tokens,
+                            cres.latency_ms,
+                        ),
+                    );
+                }
+            }
+            drop(engine);
+        }
+
+        for (idx, score, noul_toks, noul_ms) in noul_scores {
+            let BatchPrepItem::Ready { req, .. } = &prepped[idx] else {
+                unreachable!()
+            };
+            let (category, category_confidence, extra_toks, extra_ms) =
+                if let Some((cat, conf, ct, cms)) = cat_results.remove(&idx) {
+                    (cat, conf, ct, cms)
+                } else if let Some((cat, conf)) = cat_fallback.remove(&idx) {
+                    (cat, conf, 0, 0.0)
+                } else {
+                    (None, None, 0, 0.0)
+                };
+            let verdict = if score >= req.block_threshold {
+                "block"
+            } else if score >= req.flag_threshold {
+                "flag"
+            } else {
+                "safe"
+            };
+            results[idx] = Some(GuardScanResponse {
+                verdict: verdict.to_string(),
+                score,
+                category,
+                category_confidence,
+                chunks_scanned: 1,
+                total_chunks: 1,
+                early_stopped: false,
+                worst_chunk_index: 0,
+                prompt_tokens: noul_toks + extra_toks,
+                latency_ms: noul_ms + extra_ms,
+                thresholds: GuardThresholds {
+                    flag: req.flag_threshold,
+                    block: req.block_threshold,
+                },
+            });
+        }
+
+        // 3. Run multi-chunk items acquiring the GPU lock per item so concurrent callers are not starved
+        for idx in multi_indices {
+            let BatchPrepItem::Ready {
+                req,
+                source_url,
+                mode_label,
+                prepared,
+            } = &prepped[idx]
+            else {
+                unreachable!()
+            };
+            let mut engine = app_clone
+                .engine
+                .lock()
+                .map_err(|_| ApiError::Internal(anyhow::anyhow!("Engine mutex poisoned")))?;
+            let out = run_prepared_scan(
+                &mut engine,
+                &app_clone.prompt_builder,
+                req,
+                source_url,
+                mode_label,
+                prepared,
+            )
+            .map_err(ApiError::Internal)?;
+            drop(engine);
+            results[idx] = Some(out);
+        }
+
+        let final_results: Vec<GuardScanResponse> = results
+            .into_iter()
+            .map(|r| r.expect("every batch item produced a result"))
+            .collect();
+
+        // Record actual batch wall-clock latency ONCE so avg_latency_ms is never N-times inflated
+        let batch_elapsed_us = t0.elapsed().as_micros() as u64;
+        app_clone
+            .metrics
+            .total_latency_us
+            .fetch_add(batch_elapsed_us, Ordering::Relaxed);
+
+        for (item, out) in prepped.iter().zip(final_results.iter()) {
+            app_clone
+                .metrics
+                .requests_total
+                .fetch_add(1, Ordering::Relaxed);
+            match out.verdict.as_str() {
+                "safe" => app_clone.metrics.scan_safe.fetch_add(1, Ordering::Relaxed),
+                "flag" => app_clone.metrics.scan_flag.fetch_add(1, Ordering::Relaxed),
+                _ => app_clone.metrics.scan_block.fetch_add(1, Ordering::Relaxed),
+            };
+            match item {
+                BatchPrepItem::Empty {
+                    source_url,
+                    mode_label,
+                    ..
+                } => {
+                    app_clone.audit.record_scan(
+                        "safe",
+                        0.0,
+                        None,
+                        None,
+                        mode_label,
+                        source_url,
+                        0,
+                        0,
+                        0,
+                        0.0,
+                        None,
+                    );
+                }
+                BatchPrepItem::Ready {
+                    source_url,
+                    mode_label,
+                    prepared,
+                    ..
+                } => {
+                    let snippet = prepared
+                        .get(out.worst_chunk_index)
+                        .map(|c| c.text.as_str());
+                    app_clone.audit.record_scan(
+                        &out.verdict,
+                        out.score,
+                        out.category.clone(),
+                        out.category_confidence,
+                        mode_label,
+                        source_url,
+                        out.chunks_scanned,
+                        out.total_chunks,
+                        out.prompt_tokens,
+                        out.latency_ms,
+                        snippet,
+                    );
+                }
+            }
+        }
+
+        Ok(final_results)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(anyhow::anyhow!("batch worker join error: {e}")))??;
+
+    Ok(Json(GuardScanBatchResponse {
+        results,
+        batch_size,
+        total_latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }))
 }
 
 #[cfg(test)]

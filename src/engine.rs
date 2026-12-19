@@ -6,12 +6,22 @@ use anyhow::{bail, Result};
 use half::bf16;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
 const LT_WORKSPACE_BYTES: usize = 32 * 1024 * 1024; // 32 MiB cuBLASLt Tensor Core workspace
+const WMMA_ATTN_BR: usize = 64;
+pub const MAX_BATCH_PROMPTS: usize = 32;
+const GRAPH_BUCKETS: &[usize] = &[128, 256, 384, 512, 768, 1024, 1536, 2048];
+
+fn graph_bucket_for(seq_len: usize, max_seq_len: usize) -> Option<usize> {
+    GRAPH_BUCKETS
+        .iter()
+        .copied()
+        .find(|&b| b >= seq_len && b <= ((max_seq_len + 127) / 128) * 128)
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DecisionResult {
@@ -30,12 +40,14 @@ enum QuantCache {
         seq_len: usize,
         m_pad: usize,
         in_dim: usize,
+        dynamic_seq: bool,
     },
     Nvfp4 {
         input_ptr: usize,
         seq_len: usize,
         m_pad: usize,
         in_dim: usize,
+        dynamic_seq: bool,
     },
 }
 
@@ -52,6 +64,16 @@ struct ScratchBuffers {
     d_act_scale: DeviceBuf,
     /// 8-byte device float[2] for NVFP4 `[alpha, beta]`
     d_alpha_beta: DeviceBuf,
+    /// 4-byte device int32 for dynamic active seq_len inside CUDA Graphs
+    d_seq_len: DeviceBuf,
+    /// Device int32 `[MAX_BATCH_PROMPTS + 1]` cumulative sequence offsets
+    d_seq_offsets: DeviceBuf,
+    /// Device int32 `[max_seq_pad]` local RoPE positions for packed varlen batches
+    d_pos_ids: DeviceBuf,
+    /// Device int32 `[max_q_tiles]` batch index per attention Q-tile
+    d_tile_seq_idx: DeviceBuf,
+    /// Device int32 `[max_q_tiles]` token offset within sequence per attention Q-tile
+    d_tile_q_offset: DeviceBuf,
     /// Residual stream `[max_seq_pad, hidden]`
     x: DeviceBuf,
     /// Normalized hidden / residual delta `[max_seq_pad, hidden]`
@@ -71,10 +93,10 @@ struct ScratchBuffers {
 
 impl ScratchBuffers {
     fn alloc(cfg: &ModelConfig, max_seq_len: usize, inv_freq_host: &[f32]) -> Result<Self> {
-        // Pad max_seq_len up to multiple of 128 for cuBLASLt NVFP4 VEC16_UE4M3 tile alignment
         let max_seq_pad = ((max_seq_len + 127) / 128) * 128;
         let max_in = cfg.intermediate_size.max(cfg.hidden_size);
         let k_blocks_pad = ((max_in / 16) + 3) & !3;
+        let max_q_tiles = (max_seq_pad / WMMA_ATTN_BR) + MAX_BATCH_PROMPTS + 1;
 
         let lt_workspace = DeviceBuf::alloc(LT_WORKSPACE_BYTES)?;
         let act_q = DeviceBuf::alloc(
@@ -90,6 +112,11 @@ impl ScratchBuffers {
         let d_absmax_bits = DeviceBuf::alloc(16)?;
         let d_act_scale = DeviceBuf::alloc(16)?;
         let d_alpha_beta = DeviceBuf::alloc(16)?;
+        let d_seq_len = DeviceBuf::alloc(16)?;
+        let d_seq_offsets = DeviceBuf::alloc((MAX_BATCH_PROMPTS + 1) * 4)?;
+        let d_pos_ids = DeviceBuf::alloc(max_seq_pad * 4)?;
+        let d_tile_seq_idx = DeviceBuf::alloc(max_q_tiles * 4)?;
+        let d_tile_q_offset = DeviceBuf::alloc(max_q_tiles * 4)?;
 
         let hidden_bytes = max_seq_pad
             .checked_mul(cfg.hidden_size)
@@ -127,6 +154,11 @@ impl ScratchBuffers {
             + d_absmax_bits.bytes()
             + d_act_scale.bytes()
             + d_alpha_beta.bytes()
+            + d_seq_len.bytes()
+            + d_seq_offsets.bytes()
+            + d_pos_ids.bytes()
+            + d_tile_seq_idx.bytes()
+            + d_tile_q_offset.bytes()
             + x.bytes()
             + norm.bytes()
             + wide1.bytes()
@@ -142,6 +174,11 @@ impl ScratchBuffers {
             d_absmax_bits,
             d_act_scale,
             d_alpha_beta,
+            d_seq_len,
+            d_seq_offsets,
+            d_pos_ids,
+            d_tile_seq_idx,
+            d_tile_q_offset,
             x,
             norm,
             wide1,
@@ -163,13 +200,14 @@ pub struct DecisionEngine {
     max_seq_len: usize,
     host_embed_staging: Vec<u8>,
     host_last_hidden_bytes: Vec<u8>,
-    // Declared last so GPU buffers drop before cublasLt handle destruction.
+    graph_warmed: HashSet<usize>,
+    graph_failed: HashSet<usize>,
+    // Declared last so GPU buffers drop before cublasLt/stream/graph handle destruction.
     cuda: CudaContext,
 }
 
 impl Drop for DecisionEngine {
     fn drop(&mut self) {
-        // Ensure all asynchronous GPU work completes before freeing weights, scratch, or cuBLASLt.
         let _ = self.cuda.sync();
     }
 }
@@ -193,6 +231,9 @@ impl DecisionEngine {
                 decision.state_end_token_id
             );
         }
+        if cfg.head_dim != 128 {
+            bail!("Only head_dim=128 is supported (found {})", cfg.head_dim);
+        }
         if max_seq_len < 1024 || max_seq_len > decision.max_input_tokens {
             bail!(
                 "max_seq_len {} out of valid range 1024..={}",
@@ -200,18 +241,21 @@ impl DecisionEngine {
                 decision.max_input_tokens
             );
         }
-        let prompt_builder = Arc::new(PromptBuilder::load(model_dir, decision)?);
 
+        let prompt_builder = Arc::new(PromptBuilder::load(model_dir, decision)?);
         let cuda = CudaContext::new()?;
+
         let weights =
             ModelWeights::load(model_dir, &cfg, prompt_builder.unique_label_token_ids())?;
-
         let (inv_freq_host, yarn_mscale) = cfg.compute_yarn_inv_freq();
         let scratch = ScratchBuffers::alloc(&cfg, max_seq_len, &inv_freq_host)?;
+        // Guarantee all stream-0 weight & inv_freq H2D transfers complete before ctx->stream executes.
+        cuda.sync_device()?;
 
+        let load_s = t0.elapsed().as_secs_f64();
         tracing::info!(
-            "Loaded Nemotron 3.5 Decision 8B (native cuBLASLt FP8+NVFP4) in {:.2}s | layers={} (FP8={}, NVFP4={}) | VRAM: weights={:.1} MiB, scratch={:.1} MiB (max_seq={})",
-            t0.elapsed().as_secs_f64(),
+            "Loaded Nemotron 3.5 Decision 8B (cuBLASLt FP8+NVFP4 + WMMA FlashAttn + CUDA Graphs) in {:.2}s | layers={} (FP8={}, NVFP4={}) | VRAM: weights={:.1} MiB, scratch={:.1} MiB (max_seq={})",
+            load_s,
             cfg.num_hidden_layers,
             weights.fp8_count,
             weights.nvfp4_count,
@@ -220,17 +264,18 @@ impl DecisionEngine {
             max_seq_len,
         );
 
-        let host_last_hidden_bytes = vec![0u8; cfg.hidden_size * 2];
         Ok(Self {
-            cuda,
+            host_embed_staging: Vec::with_capacity(max_seq_len.min(4096) * cfg.hidden_size * 2),
+            host_last_hidden_bytes: vec![0u8; cfg.hidden_size * 2],
             cfg,
             weights,
             prompt_builder,
             scratch,
             yarn_mscale,
             max_seq_len,
-            host_embed_staging: Vec::new(),
-            host_last_hidden_bytes,
+            graph_warmed: HashSet::new(),
+            graph_failed: HashSet::new(),
+            cuda,
         })
     }
 
@@ -262,26 +307,20 @@ impl DecisionEngine {
         self.run_built_prompt(&built)
     }
 
-    pub fn run_built_prompt(&mut self, built: &BuiltPrompt) -> Result<DecisionResult> {
-        let t0 = Instant::now();
-        validate_temperature(built.temperature)?;
-        let seq_len = built.token_ids.len();
-        if seq_len == 0 {
-            bail!("Empty token sequence");
-        }
-        if seq_len > self.max_seq_len {
-            bail!(
-                "Prompt length {} tokens exceeds configured max_seq_len {}",
-                seq_len,
-                self.max_seq_len
-            );
-        }
-
-        // 1. Gather embeddings on CPU mmap and upload `[seq_len, hidden_size]` BF16 -> GPU `x`
-        self.weights
-            .gather_embeddings(&built.token_ids, &mut self.host_embed_staging)?;
-        self.scratch.x.copy_from_host(&self.host_embed_staging)?;
-
+    /// Execute the 34-layer Transformer + final RMSNorm forward pass.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_transformer_layers(
+        &self,
+        active_rows: usize,
+        grid_rows: usize,
+        force_m_pad: Option<usize>,
+        d_seq_len: Option<&DeviceBuf>,
+        d_pos_ids: Option<&DeviceBuf>,
+        d_seq_offsets: Option<&DeviceBuf>,
+        d_tile_seq_idx: Option<&DeviceBuf>,
+        d_tile_q_offset: Option<&DeviceBuf>,
+        num_q_tiles: usize,
+    ) -> Result<()> {
         let hidden = self.cfg.hidden_size;
         let inter = self.cfg.intermediate_size;
         let n_q = self.cfg.num_attention_heads;
@@ -292,18 +331,17 @@ impl DecisionEngine {
         let l4_beta = self.cfg.rope_parameters.llama_4_scaling_beta as f32;
         let orig_max_pos = self.cfg.rope_parameters.original_max_position_embeddings as f32;
 
-        // 2. Run all 34 bidirectional Ministral 3 Transformer layers using native cuBLASLt FP8 + NVFP4
         for layer in &self.weights.layers {
             self.cuda.rmsnorm_bf16(
                 &self.scratch.x,
                 &layer.input_layernorm,
                 &self.scratch.norm,
-                seq_len,
+                d_seq_len,
+                grid_rows,
                 hidden,
                 eps,
             )?;
 
-            // Reuse quantized `norm` across Q, K, V projections when they share precision
             let mut qcache = QuantCache::None;
             project_linear(
                 &self.cuda,
@@ -311,7 +349,9 @@ impl DecisionEngine {
                 &layer.q_proj,
                 &self.scratch,
                 &self.scratch.wide1,
-                seq_len,
+                active_rows,
+                force_m_pad,
+                d_seq_len,
                 &mut qcache,
             )?;
             project_linear(
@@ -320,7 +360,9 @@ impl DecisionEngine {
                 &layer.k_proj,
                 &self.scratch,
                 &self.scratch.k,
-                seq_len,
+                active_rows,
+                force_m_pad,
+                d_seq_len,
                 &mut qcache,
             )?;
             project_linear(
@@ -329,7 +371,9 @@ impl DecisionEngine {
                 &layer.v_proj,
                 &self.scratch,
                 &self.scratch.v,
-                seq_len,
+                active_rows,
+                force_m_pad,
+                d_seq_len,
                 &mut qcache,
             )?;
 
@@ -337,7 +381,9 @@ impl DecisionEngine {
                 &self.scratch.wide1,
                 &self.scratch.k,
                 &self.scratch.inv_freq,
-                seq_len,
+                d_pos_ids,
+                d_seq_len,
+                grid_rows,
                 n_q,
                 n_kv,
                 head_dim,
@@ -351,7 +397,11 @@ impl DecisionEngine {
                 &self.scratch.k,
                 &self.scratch.v,
                 &self.scratch.wide2,
-                seq_len,
+                d_seq_offsets,
+                d_tile_seq_idx,
+                d_tile_q_offset,
+                num_q_tiles,
+                grid_rows,
                 n_q,
                 n_kv,
                 sm_scale,
@@ -364,22 +414,29 @@ impl DecisionEngine {
                 &layer.o_proj,
                 &self.scratch,
                 &self.scratch.norm,
-                seq_len,
+                active_rows,
+                force_m_pad,
+                d_seq_len,
                 &mut o_cache,
             )?;
-            self.cuda
-                .residual_add_bf16(&self.scratch.x, &self.scratch.norm, seq_len * hidden)?;
+            self.cuda.residual_add_bf16(
+                &self.scratch.x,
+                &self.scratch.norm,
+                d_seq_len,
+                grid_rows,
+                hidden,
+            )?;
 
             self.cuda.rmsnorm_bf16(
                 &self.scratch.x,
                 &layer.post_attention_layernorm,
                 &self.scratch.norm,
-                seq_len,
+                d_seq_len,
+                grid_rows,
                 hidden,
                 eps,
             )?;
 
-            // Reuse quantized `norm` across Gate and Up projections when they share precision
             let mut mlp_cache = QuantCache::None;
             project_linear(
                 &self.cuda,
@@ -387,7 +444,9 @@ impl DecisionEngine {
                 &layer.gate_proj,
                 &self.scratch,
                 &self.scratch.wide1,
-                seq_len,
+                active_rows,
+                force_m_pad,
+                d_seq_len,
                 &mut mlp_cache,
             )?;
             project_linear(
@@ -396,14 +455,18 @@ impl DecisionEngine {
                 &layer.up_proj,
                 &self.scratch,
                 &self.scratch.wide2,
-                seq_len,
+                active_rows,
+                force_m_pad,
+                d_seq_len,
                 &mut mlp_cache,
             )?;
             self.cuda.swiglu_bf16(
                 &self.scratch.wide1,
                 &self.scratch.wide2,
                 &self.scratch.wide1,
-                seq_len * inter,
+                d_seq_len,
+                grid_rows,
+                inter,
             )?;
 
             let mut down_cache = QuantCache::None;
@@ -413,29 +476,43 @@ impl DecisionEngine {
                 &layer.down_proj,
                 &self.scratch,
                 &self.scratch.norm,
-                seq_len,
+                active_rows,
+                force_m_pad,
+                d_seq_len,
                 &mut down_cache,
             )?;
-            self.cuda
-                .residual_add_bf16(&self.scratch.x, &self.scratch.norm, seq_len * hidden)?;
+            self.cuda.residual_add_bf16(
+                &self.scratch.x,
+                &self.scratch.norm,
+                d_seq_len,
+                grid_rows,
+                hidden,
+            )?;
         }
 
-        // 3. Final RMSNorm
+        // Final RMSNorm
         self.cuda.rmsnorm_bf16(
             &self.scratch.x,
             &self.weights.final_norm,
             &self.scratch.norm,
-            seq_len,
+            d_seq_len,
+            grid_rows,
             hidden,
             eps,
-        )?;
-        self.cuda.sync()?;
+        )
+    }
 
-        // 4. Copy ONLY the final readout token (`<SPECIAL_100>`, index `seq_len - 1`) hidden vector (8 KiB)
-        let last_offset = (seq_len - 1) * hidden * 2;
+    fn decode_readout_row(
+        &mut self,
+        built: &BuiltPrompt,
+        row_index: usize,
+        latency_ms: f64,
+    ) -> Result<DecisionResult> {
+        let hidden = self.cfg.hidden_size;
+        let offset = row_index * hidden * 2;
         self.scratch
             .norm
-            .copy_slice_to_host(last_offset, &mut self.host_last_hidden_bytes)?;
+            .copy_slice_to_host(offset, &mut self.host_last_hidden_bytes)?;
 
         let mut hidden_f32 = Vec::with_capacity(hidden);
         for chunk in self.host_last_hidden_bytes.chunks_exact(2) {
@@ -446,7 +523,6 @@ impl DecisionEngine {
             hidden_f32.push(v);
         }
 
-        // 5. Compute exact FP32 candidate logits + temperature-scaled softmax (strictly finite)
         let inv_temp = 1.0f32 / built.temperature;
         let mut scaled_logits = Vec::with_capacity(built.candidates.len());
         let mut max_logit = f32::NEG_INFINITY;
@@ -500,12 +576,246 @@ impl DecisionEngine {
             choice: best_label,
             probabilities,
             confidence: best_prob,
-            prompt_tokens: seq_len,
-            latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            prompt_tokens: built.token_ids.len(),
+            latency_ms,
         })
+    }
+
+    pub fn run_built_prompt(&mut self, built: &BuiltPrompt) -> Result<DecisionResult> {
+        let t0 = Instant::now();
+        validate_temperature(built.temperature)?;
+        let seq_len = built.token_ids.len();
+        if seq_len == 0 {
+            bail!("Empty token sequence");
+        }
+        if seq_len > self.max_seq_len {
+            bail!(
+                "Prompt length {} tokens exceeds configured max_seq_len {}",
+                seq_len,
+                self.max_seq_len
+            );
+        }
+
+        // Gather embeddings on CPU mmap and upload `[seq_len, hidden_size]` BF16 on ctx->stream
+        self.weights
+            .gather_embeddings(&built.token_ids, &mut self.host_embed_staging)?;
+        self.cuda
+            .memcpy_h2d_async(&self.scratch.x, &self.host_embed_staging)?;
+
+        if let Some(bucket) = graph_bucket_for(seq_len, self.max_seq_len) {
+            let seq_i32 = i32::try_from(seq_len)?;
+            self.cuda
+                .memcpy_h2d_async(&self.scratch.d_seq_len, &seq_i32.to_le_bytes())?;
+            let offsets: [u8; 8] = {
+                let mut b = [0u8; 8];
+                b[0..4].copy_from_slice(&0i32.to_le_bytes());
+                b[4..8].copy_from_slice(&seq_i32.to_le_bytes());
+                b
+            };
+            self.cuda
+                .memcpy_h2d_async(&self.scratch.d_seq_offsets, &offsets)?;
+
+            let num_q_tiles = (bucket + WMMA_ATTN_BR - 1) / WMMA_ATTN_BR;
+
+            if self.cuda.graph_has(bucket) {
+                self.cuda.graph_launch(bucket)?;
+            } else if self.graph_warmed.contains(&bucket) && !self.graph_failed.contains(&bucket) {
+                // Capture CUDA Graph on second invocation (cuBLASLt heuristics are already cached)
+                let capture_res = (|| -> Result<()> {
+                    self.cuda.graph_begin_capture()?;
+                    if let Err(e) = self.dispatch_transformer_layers(
+                        bucket,
+                        bucket,
+                        Some(bucket),
+                        Some(&self.scratch.d_seq_len),
+                        None,
+                        Some(&self.scratch.d_seq_offsets),
+                        None,
+                        None,
+                        num_q_tiles,
+                    ) {
+                        self.cuda.graph_abort_capture();
+                        return Err(e);
+                    }
+                    self.cuda.graph_end_capture(bucket)?;
+                    Ok(())
+                })();
+                match capture_res {
+                    Ok(()) => {
+                        self.cuda.graph_launch(bucket)?;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "CUDA Graph capture failed for bucket {} ({}); falling back to eager",
+                            bucket,
+                            e
+                        );
+                        self.graph_failed.insert(bucket);
+                        self.dispatch_transformer_layers(
+                            bucket,
+                            bucket,
+                            Some(bucket),
+                            Some(&self.scratch.d_seq_len),
+                            None,
+                            Some(&self.scratch.d_seq_offsets),
+                            None,
+                            None,
+                            num_q_tiles,
+                        )?;
+                    }
+                }
+            } else {
+                // First call for this bucket: run eager to warm cuBLASLt heuristic cache
+                self.dispatch_transformer_layers(
+                    bucket,
+                    bucket,
+                    Some(bucket),
+                    Some(&self.scratch.d_seq_len),
+                    None,
+                    Some(&self.scratch.d_seq_offsets),
+                    None,
+                    None,
+                    num_q_tiles,
+                )?;
+                self.graph_warmed.insert(bucket);
+            }
+        } else {
+            // Long sequence (>2048): run eager path with exact seq_len
+            let num_q_tiles = (seq_len + WMMA_ATTN_BR - 1) / WMMA_ATTN_BR;
+            self.dispatch_transformer_layers(
+                seq_len,
+                seq_len,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                num_q_tiles,
+            )?;
+        }
+
+        self.cuda.sync()?;
+        let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.decode_readout_row(built, seq_len - 1, latency_ms)
+    }
+
+    /// Packed variable-length batched inference: executes up to `MAX_BATCH_PROMPTS` independent
+    /// prompts in a SINGLE GPU forward pass with strict per-sequence attention isolation.
+    pub fn run_built_prompts_batch(&mut self, prompts: &[&BuiltPrompt]) -> Result<Vec<DecisionResult>> {
+        if prompts.is_empty() {
+            return Ok(Vec::new());
+        }
+        if prompts.len() == 1 {
+            return Ok(vec![self.run_built_prompt(prompts[0])?]);
+        }
+        if prompts.len() > MAX_BATCH_PROMPTS {
+            bail!(
+                "Batch size {} exceeds MAX_BATCH_PROMPTS ({})",
+                prompts.len(),
+                MAX_BATCH_PROMPTS
+            );
+        }
+
+        let t0 = Instant::now();
+        let mut total_tokens = 0usize;
+        for p in prompts {
+            validate_temperature(p.temperature)?;
+            if p.token_ids.is_empty() {
+                bail!("Empty token sequence in batch");
+            }
+            total_tokens = total_tokens
+                .checked_add(p.token_ids.len())
+                .ok_or_else(|| anyhow::anyhow!("Batch token count overflow"))?;
+        }
+        if total_tokens > self.max_seq_len {
+            bail!(
+                "Combined batch length {} tokens exceeds configured max_seq_len {}",
+                total_tokens,
+                self.max_seq_len
+            );
+        }
+
+        // Pack token IDs, cumulative offsets, local RoPE positions, and WMMA Q-tile map
+        let mut packed_ids = Vec::with_capacity(total_tokens);
+        let mut seq_offsets: Vec<i32> = Vec::with_capacity(prompts.len() + 1);
+        let mut pos_ids: Vec<i32> = Vec::with_capacity(total_tokens);
+        let mut tile_seq_idx: Vec<i32> = Vec::new();
+        let mut tile_q_offset: Vec<i32> = Vec::new();
+
+        seq_offsets.push(0);
+        for (b, p) in prompts.iter().enumerate() {
+            let len = p.token_ids.len();
+            packed_ids.extend_from_slice(&p.token_ids);
+            for pos in 0..len {
+                pos_ids.push(i32::try_from(pos)?);
+            }
+            let n_tiles = (len + WMMA_ATTN_BR - 1) / WMMA_ATTN_BR;
+            for t in 0..n_tiles {
+                tile_seq_idx.push(i32::try_from(b)?);
+                tile_q_offset.push(i32::try_from(t * WMMA_ATTN_BR)?);
+            }
+            let next_off = seq_offsets
+                .last()
+                .copied()
+                .unwrap_or(0)
+                .checked_add(i32::try_from(len)?)
+                .ok_or_else(|| anyhow::anyhow!("seq_offsets overflow"))?;
+            seq_offsets.push(next_off);
+        }
+
+        self.weights
+            .gather_embeddings(&packed_ids, &mut self.host_embed_staging)?;
+        self.cuda
+            .memcpy_h2d_async(&self.scratch.x, &self.host_embed_staging)?;
+
+        let to_le_bytes = |slice: &[i32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(slice.len() * 4);
+            for &v in slice {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        };
+        let seq_offsets_bytes = to_le_bytes(&seq_offsets);
+        let pos_ids_bytes = to_le_bytes(&pos_ids);
+        let tile_seq_idx_bytes = to_le_bytes(&tile_seq_idx);
+        let tile_q_offset_bytes = to_le_bytes(&tile_q_offset);
+        self.cuda
+            .memcpy_h2d_async(&self.scratch.d_seq_offsets, &seq_offsets_bytes)?;
+        self.cuda
+            .memcpy_h2d_async(&self.scratch.d_pos_ids, &pos_ids_bytes)?;
+        self.cuda
+            .memcpy_h2d_async(&self.scratch.d_tile_seq_idx, &tile_seq_idx_bytes)?;
+        self.cuda
+            .memcpy_h2d_async(&self.scratch.d_tile_q_offset, &tile_q_offset_bytes)?;
+
+        let num_q_tiles = tile_seq_idx.len();
+        self.dispatch_transformer_layers(
+            total_tokens,
+            total_tokens,
+            None,
+            None,
+            Some(&self.scratch.d_pos_ids),
+            Some(&self.scratch.d_seq_offsets),
+            Some(&self.scratch.d_tile_seq_idx),
+            Some(&self.scratch.d_tile_q_offset),
+            num_q_tiles,
+        )?;
+
+        self.cuda.sync()?;
+        let batch_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let amortized_ms = batch_ms / (prompts.len() as f64);
+
+        let mut results = Vec::with_capacity(prompts.len());
+        for (b, p) in prompts.iter().enumerate() {
+            let readout_row = (seq_offsets[b + 1] as usize) - 1;
+            results.push(self.decode_readout_row(p, readout_row, amortized_ms)?);
+        }
+        Ok(results)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn project_linear(
     cuda: &CudaContext,
     input: &DeviceBuf,
@@ -513,12 +823,15 @@ fn project_linear(
     scratch: &ScratchBuffers,
     output: &DeviceBuf,
     seq_len: usize,
+    force_m_pad: Option<usize>,
+    d_seq_len: Option<&DeviceBuf>,
     qcache: &mut QuantCache,
 ) -> Result<()> {
     let input_ptr = input.as_ptr() as usize;
     if input_ptr == output.as_ptr() as usize {
         bail!("project_linear input and output buffers must not alias");
     }
+    let dynamic_seq = d_seq_len.is_some();
     match weight {
         LinearWeight::Fp8 {
             weight: w_fp8,
@@ -526,12 +839,13 @@ fn project_linear(
             out_dim,
             in_dim,
         } => {
-            let m_pad = ((seq_len + 15) / 16) * 16;
+            let m_pad = force_m_pad.unwrap_or_else(|| ((seq_len + 15) / 16) * 16);
             let want = QuantCache::Fp8 {
                 input_ptr,
                 seq_len,
                 m_pad,
                 in_dim: *in_dim,
+                dynamic_seq,
             };
             if *qcache != want {
                 cuda.quant_bf16_to_fp8(
@@ -539,6 +853,7 @@ fn project_linear(
                     &scratch.d_absmax_bits,
                     &scratch.act_q,
                     &scratch.d_act_scale,
+                    d_seq_len,
                     seq_len,
                     m_pad,
                     *in_dim,
@@ -564,12 +879,13 @@ fn project_linear(
             out_dim,
             in_dim,
         } => {
-            let m_pad = ((seq_len + 127) / 128) * 128;
+            let m_pad = force_m_pad.unwrap_or_else(|| ((seq_len + 127) / 128) * 128);
             let want = QuantCache::Nvfp4 {
                 input_ptr,
                 seq_len,
                 m_pad,
                 in_dim: *in_dim,
+                dynamic_seq,
             };
             if *qcache != want {
                 cuda.quant_bf16_to_nvfp4(
@@ -578,6 +894,7 @@ fn project_linear(
                     &scratch.act_q,
                     &scratch.act_scales_sw,
                     &scratch.d_act_scale,
+                    d_seq_len,
                     seq_len,
                     m_pad,
                     *in_dim,

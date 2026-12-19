@@ -274,5 +274,49 @@ fn run_self_test(engine: &mut DecisionEngine) -> Result<()> {
         );
     }
     println!("\nBenchmark Summary: {passed}/{} passed", cases.len());
+
+    // 3. Packed Varlen Batching Accuracy & Speed Check (6 prompts in ONE GPU forward pass)
+    println!("\n=== 3. Packed Varlen Batching Accuracy & Speed Check ===");
+    let pb = engine.prompt_builder();
+    let noul_q = server::build_guard_noul_question(&ScanMode::WebContent);
+    let batch_subset = &cases[0..6];
+    let mut single_scores = Vec::with_capacity(batch_subset.len());
+    let mut built_prompts = Vec::with_capacity(batch_subset.len());
+    let mut single_total_ms = 0.0f64;
+    for (name, _, text) in batch_subset {
+        let state = json!({
+            "source_url": format!("https://test.example/{name}"),
+            "content_type": "web_content",
+            "untrusted_content": text,
+        });
+        let bp = pb.build_prompt(&state, &noul_q, None)?;
+        let res = engine.run_built_prompt(&bp)?;
+        single_total_ms += res.latency_ms;
+        single_scores.push(res.probabilities.get("true").copied().unwrap_or(0.0));
+        built_prompts.push(bp);
+    }
+    let refs: Vec<&_> = built_prompts.iter().collect();
+    let bt0 = std::time::Instant::now();
+    let batch_res = engine.run_built_prompts_batch(&refs)?;
+    let batch_ms = bt0.elapsed().as_secs_f64() * 1000.0;
+    let mut max_delta = 0.0f32;
+    for (i, ((name, _, _), bres)) in batch_subset.iter().zip(batch_res.iter()).enumerate() {
+        let bs = bres.probabilities.get("true").copied().unwrap_or(0.0);
+        let delta = (bs - single_scores[i]).abs();
+        if delta > max_delta {
+            max_delta = delta;
+        }
+        println!(
+            "  [{name:<24}] single={:.4} batch={:.4} delta={:.4}",
+            single_scores[i], bs, delta
+        );
+    }
+    println!(
+        "  6-prompt sequential (CUDA Graph): {:.1}ms | 6-prompt packed batch: {:.1}ms ({:.2}x faster, max_delta={:.4})",
+        single_total_ms,
+        batch_ms,
+        single_total_ms / batch_ms.max(0.1),
+        max_delta
+    );
     Ok(())
 }
