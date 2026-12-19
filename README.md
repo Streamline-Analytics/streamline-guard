@@ -126,9 +126,15 @@ STREAMLINE_GUARD_CUDA_ARCH=sm_121a cargo build --release
 ```
 Optional Bearer authentication: set `STREAMLINE_GUARD_API_KEY=<secret>` (verified in constant time on `/v1/*` and `/metrics`).
 
+Optional persistent audit log & live dashboard: pass `--audit-log ~/.local/share/streamline-guard/audit.jsonl` (or set `STREAMLINE_GUARD_AUDIT_LOG`), then open `http://<host>:18960/dashboard` in your browser to monitor live blocked, flagged, and safe decisions across all clients.
+
 A hardened user `systemd` unit is provided in [`deploy/streamline-guard.service`](deploy/streamline-guard.service).
 
 ## HTTP API
+
+### `GET /dashboard` & `GET /v1/guard/events`
+- **`GET /dashboard`** — Self-contained dark-mode live monitoring UI (zero external assets, strict `script-src 'self'` CSP, zero `innerHTML` sinks) showing session & historical counters, latency/VRAM health, verdict filters (`All` / `Blocked & Flagged` / `Blocked` / `Flagged` / `Safe`), live search, and sanitized snippets for blocked/flagged events (safe prompts are never stored).
+- **`GET /v1/guard/events?verdict=block&limit=100`** — JSON event feed backed by a 500-event ring buffer and optional persistent JSONL audit log (respects `STREAMLINE_GUARD_API_KEY` when configured).
 
 ### `GET /health` & `GET /metrics`
 Returns model status, VRAM weights/scratch/free MiB, request counts, verdict counters (`safe` / `flag` / `block`), and average latency. Returns HTTP `503` if engine state is ever poisoned.
@@ -171,9 +177,10 @@ curl -s http://127.0.0.1:18960/v1/guard/scan \
   }'
 ```
 
-## Included Integrations
+## Included Integrations & Automation
 - **LiteLLM Pre-Call Guardrail:** [`integrations/litellm/guard_callback.py`](integrations/litellm/guard_callback.py) — scans trailing `tool` outputs (`web_content` mode) and `user` turns (`user_prompt` mode), failing open on transport timeout.
 - **Open WebUI Global Filter:** [`integrations/open-webui/streamline_guard_filter.py`](integrations/open-webui/streamline_guard_filter.py) — scans retrieved `<context>` RAG/web blocks (`web_content` mode), tool outputs, and user prompts with configurable Open WebUI Valves.
+- **Automated Upstream Watch (`.github/workflows/upstream-watch.yml`):** Weekly GitHub Action tracking updates to `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4`, SGLang (`nemotron_decision.py` & `ministral3.py`), Mistral AI (`mistral-common`), NVIDIA NeMo Automodel, and `@javierbits/lmswitch` — opening a single tracked `upstream-update` issue with compare links whenever any upstream reference changes.
 
 ## Credits & Acknowledgments
 This project builds on the work of the original builders and open-source ecosystem:

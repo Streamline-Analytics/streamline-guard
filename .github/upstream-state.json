@@ -1,0 +1,20 @@
+{
+  "hf_nemotron_decision_8b": {
+    "ref": "c6b695cf42f0130b159163e580d1af765c9fd804"
+  },
+  "sglang_nemotron_decision_py": {
+    "ref": "073f64c31893185b23eb86c9aeb626e7bb816409"
+  },
+  "sglang_ministral3_py": {
+    "ref": "b1ef3a60797aa6c29bcfa4cc3bc135dd2f19ec22"
+  },
+  "mistral_common_release": {
+    "ref": "v1.13.1"
+  },
+  "nemo_automodel_release": {
+    "ref": "v0.7.0"
+  },
+  "javierbits_lmswitch": {
+    "ref": "ec61dadb47e9ba22df1a6de44777ea4c386c5273"
+  }
+}

@@ -1,3 +1,4 @@
+mod audit;
 mod config;
 mod cuda_ffi;
 mod engine;
@@ -36,7 +37,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Start the HTTP API server (/health, /metrics, /v1/systemone, /v1/guard/scan)
+    /// Start the HTTP API server (/health, /metrics, /dashboard, /v1/systemone, /v1/guard/scan, /v1/guard/events)
     Serve {
         /// Bind host IP(s) — repeatable or comma-separated (default 127.0.0.1; 0.0.0.0/:: refused unless --allow-unspecified)
         #[arg(long, default_values_t = vec![IpAddr::from([127, 0, 0, 1])], value_delimiter = ',', env = "STREAMLINE_GUARD_HOST")]
@@ -53,6 +54,10 @@ enum Commands {
         /// Optional Bearer token required for /v1/* and /metrics endpoints
         #[arg(long, env = "STREAMLINE_GUARD_API_KEY")]
         api_key: Option<String>,
+
+        /// Optional JSONL file path to persist scan audit events (reloaded on startup for /dashboard)
+        #[arg(long, env = "STREAMLINE_GUARD_AUDIT_LOG")]
+        audit_log: Option<PathBuf>,
     },
     /// Run built-in calibration & prompt-injection accuracy suite directly on GPU
     SelfTest,
@@ -82,6 +87,7 @@ async fn main() -> Result<()> {
             port,
             allow_unspecified,
             api_key,
+            audit_log,
         } => {
             if host.is_empty() {
                 bail!("At least one --host IP address is required");
@@ -100,7 +106,19 @@ async fn main() -> Result<()> {
                     addrs.push(addr);
                 }
             }
-            let api_key = api_key.filter(|k| !k.trim().is_empty());
+            let api_key = api_key
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty());
+            if api_key.is_none()
+                && addrs
+                    .iter()
+                    .any(|a| !a.ip().is_loopback() && !a.ip().to_canonical().is_loopback())
+            {
+                tracing::warn!(
+                    "streamline-guard is bound to a non-loopback address without STREAMLINE_GUARD_API_KEY; \
+                     /v1/*, /metrics, and /dashboard are accessible to any host on those interfaces"
+                );
+            }
             let engine = DecisionEngine::load(&cli.model_dir, cli.max_seq_len)?;
             let model_name = cli
                 .model_dir
@@ -108,7 +126,8 @@ async fn main() -> Result<()> {
                 .and_then(|n| n.to_str())
                 .unwrap_or("nemotron-3.5-decision-8b-nvfp4")
                 .to_string();
-            let state = Arc::new(AppState::new(engine, model_name, api_key));
+            let audit_log = audit_log.filter(|p| !p.as_os_str().is_empty());
+            let state = Arc::new(AppState::new(engine, model_name, api_key, audit_log));
             server::serve(state, &addrs).await?;
         }
         Commands::SelfTest => {

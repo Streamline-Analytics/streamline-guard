@@ -8,9 +8,12 @@ fn main() {
     println!("cargo:rerun-if-env-changed=STREAMLINE_GUARD_CUDA_ARCH");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if target_os != "linux" {
-        // Allow `cargo check` / unit tests of prompt/config/server logic on macOS without CUDA.
-        println!("cargo:rustc-cfg=feature=\"cpu_stub\"");
+    let cpu_stub = env::var_os("CARGO_FEATURE_CPU_STUB").is_some();
+    if target_os != "linux" || cpu_stub {
+        // Allow `cargo check` / unit tests of prompt/config/server/audit logic without CUDA.
+        if !cpu_stub {
+            println!("cargo:rustc-cfg=feature=\"cpu_stub\"");
+        }
         return;
     }
 

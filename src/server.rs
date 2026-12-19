@@ -1,11 +1,12 @@
+use crate::audit::{is_bidi_or_invisible, AuditLog, MAX_RING_EVENTS};
 use crate::config::validate_temperature;
 use crate::cuda_ffi::CudaContext;
 use crate::engine::{DecisionEngine, DecisionResult};
 use crate::prompt::{BuiltPrompt, OptionInput, PromptBuilder, QuestionKind, QuestionSpec};
 use axum::{
-    extract::{DefaultBodyLimit, State},
-    http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
+    extract::{DefaultBodyLimit, Query, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Redirect, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -13,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex,
@@ -26,6 +28,8 @@ const MAX_SCAN_CHUNKS: usize = 24; // ~42K tokens full coverage; larger inputs r
 const MAX_SUBCHUNKS_AFTER_ESCAPE: usize = 48;
 const MAX_CONCURRENT_REQUESTS: usize = 8;
 const MAX_SOURCE_URL_CHARS: usize = 256;
+const DASHBOARD_HTML: &str = include_str!("dashboard.html");
+const DASHBOARD_JS: &str = include_str!("dashboard.js");
 
 struct Metrics {
     requests_total: AtomicU64,
@@ -95,10 +99,16 @@ pub struct AppState {
     vram_scratch_bytes: usize,
     max_seq_len: usize,
     metrics: Metrics,
+    audit: Arc<AuditLog>,
 }
 
 impl AppState {
-    pub fn new(engine: DecisionEngine, model_name: String, api_key: Option<String>) -> Self {
+    pub fn new(
+        engine: DecisionEngine,
+        model_name: String,
+        api_key: Option<String>,
+        audit_log_path: Option<PathBuf>,
+    ) -> Self {
         let prompt_builder = engine.prompt_builder();
         let vram_weights_bytes = engine.vram_weights_bytes();
         let vram_scratch_bytes = engine.vram_scratch_bytes();
@@ -114,6 +124,7 @@ impl AppState {
             vram_scratch_bytes,
             max_seq_len,
             metrics: Metrics::new(),
+            audit: Arc::new(AuditLog::new(audit_log_path)),
         }
     }
 
@@ -151,10 +162,14 @@ pub async fn serve(state: Arc<AppState>, bind_addrs: &[SocketAddr]) -> anyhow::R
         anyhow::bail!("At least one bind address is required");
     }
     let app = Router::new()
+        .route("/", get(|| async { Redirect::temporary("/dashboard") }))
+        .route("/dashboard", get(dashboard_handler))
+        .route("/dashboard.js", get(dashboard_js_handler))
         .route("/health", get(health_handler))
         .route("/metrics", get(metrics_handler))
         .route("/v1/systemone", post(systemone_handler))
         .route("/v1/guard/scan", post(guard_scan_handler))
+        .route("/v1/guard/events", get(guard_events_handler))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(state);
 
@@ -282,7 +297,7 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
 async fn metrics_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     state.verify_auth(&headers)?;
     let reqs = state.metrics.requests_total.load(Ordering::Relaxed);
     let total_us = state.metrics.total_latency_us.load(Ordering::Relaxed);
@@ -292,16 +307,118 @@ async fn metrics_handler(
         0.0
     };
     let (vram_free, vram_total) = query_mem_info_async().await;
-    Ok(Json(json!({
-        "requests_total": reqs,
-        "scan_safe": state.metrics.scan_safe.load(Ordering::Relaxed),
-        "scan_flag": state.metrics.scan_flag.load(Ordering::Relaxed),
-        "scan_block": state.metrics.scan_block.load(Ordering::Relaxed),
-        "avg_latency_ms": avg_ms,
-        "vram_free_bytes": vram_free,
-        "vram_total_bytes": vram_total,
-        "uptime_secs": state.started_at.elapsed().as_secs(),
-    })))
+    Ok((
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        Json(json!({
+            "requests_total": reqs,
+            "scan_safe": state.metrics.scan_safe.load(Ordering::Relaxed),
+            "scan_flag": state.metrics.scan_flag.load(Ordering::Relaxed),
+            "scan_block": state.metrics.scan_block.load(Ordering::Relaxed),
+            "avg_latency_ms": avg_ms,
+            "vram_free_bytes": vram_free,
+            "vram_total_bytes": vram_total,
+            "uptime_secs": state.started_at.elapsed().as_secs(),
+        })),
+    )
+        .into_response())
+}
+
+async fn dashboard_handler() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::X_FRAME_OPTIONS, "DENY"),
+            (header::REFERRER_POLICY, "no-referrer"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        DASHBOARD_HTML,
+    )
+        .into_response()
+}
+
+async fn dashboard_js_handler() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::REFERRER_POLICY, "no-referrer"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        DASHBOARD_JS,
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct EventsQuery {
+    #[serde(default)]
+    verdict: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn guard_events_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<EventsQuery>,
+) -> Result<Response, ApiError> {
+    state.verify_auth(&headers)?;
+    let filter = query.verdict.as_deref().map(str::trim);
+    if let Some(v) = filter {
+        if !matches!(
+            v,
+            "" | "all" | "alerts" | "flagged_or_blocked" | "block" | "flag" | "safe"
+        ) {
+            return Err(ApiError::BadRequest(format!(
+                "Invalid verdict filter '{v}': expected all, alerts, block, flag, or safe"
+            )));
+        }
+    }
+    let limit = query.limit.unwrap_or(100).clamp(1, MAX_RING_EVENTS);
+    let events = state.audit.list_recent(filter, limit);
+    let ring_counts = state.audit.ring_counts();
+    let reqs = state.metrics.requests_total.load(Ordering::Relaxed);
+    let total_us = state.metrics.total_latency_us.load(Ordering::Relaxed);
+    let avg_ms = if reqs > 0 {
+        (total_us as f64 / reqs as f64) / 1000.0
+    } else {
+        0.0
+    };
+    Ok((
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        Json(json!({
+            "stats": {
+                "model": state.model_name,
+                "max_seq_len": state.max_seq_len,
+                "requests_total": reqs,
+                "scan_safe": state.metrics.scan_safe.load(Ordering::Relaxed),
+                "scan_flag": state.metrics.scan_flag.load(Ordering::Relaxed),
+                "scan_block": state.metrics.scan_block.load(Ordering::Relaxed),
+                "avg_latency_ms": avg_ms,
+                "vram_weights_mb": (state.vram_weights_bytes as f64 / (1024.0 * 1024.0)).round(),
+                "vram_scratch_mb": (state.vram_scratch_bytes as f64 / (1024.0 * 1024.0)).round(),
+                "uptime_secs": state.started_at.elapsed().as_secs(),
+            },
+            "ring_counts": ring_counts,
+            "audit_persistent": state.audit.is_persistent(),
+            "ring_capacity": MAX_RING_EVENTS,
+            "events": events,
+        })),
+    )
+        .into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -493,7 +610,7 @@ fn sanitize_source_url(raw: Option<&str>) -> String {
     };
     let cleaned: String = s
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|&c| !c.is_control() && !is_bidi_or_invisible(c))
         .take(MAX_SOURCE_URL_CHARS)
         .collect();
     if cleaned.trim().is_empty() {
@@ -851,6 +968,30 @@ async fn guard_scan_handler(
     if req.content.trim().is_empty() {
         app.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
         app.metrics.scan_safe.fetch_add(1, Ordering::Relaxed);
+        let source_url = sanitize_source_url(req.source_url.as_deref());
+        let mode_label = match req.mode {
+            ScanMode::WebContent => "web_content",
+            ScanMode::ToolOutput => "tool_output",
+            ScanMode::ShellCommand => "shell_command",
+            ScanMode::UserPrompt => "user_prompt",
+        };
+        let audit = Arc::clone(&app.audit);
+        let _ = tokio::task::spawn_blocking(move || {
+            audit.record_scan(
+                "safe",
+                0.0,
+                None,
+                None,
+                mode_label,
+                &source_url,
+                0,
+                0,
+                0,
+                0.0,
+                None,
+            );
+        })
+        .await;
         return Ok(Json(GuardScanResponse {
             verdict: "safe".to_string(),
             score: 0.0,
@@ -899,6 +1040,8 @@ async fn guard_scan_handler(
             &prepared,
         )
         .map_err(ApiError::Internal)?;
+        // Release GPU mutex before metrics/audit file I/O so disk writes never stall inference.
+        drop(engine);
 
         app_clone
             .metrics
@@ -913,6 +1056,22 @@ async fn guard_scan_handler(
             "flag" => app_clone.metrics.scan_flag.fetch_add(1, Ordering::Relaxed),
             _ => app_clone.metrics.scan_block.fetch_add(1, Ordering::Relaxed),
         };
+        let worst_snippet = prepared
+            .get(out.worst_chunk_index)
+            .map(|c| c.text.as_str());
+        app_clone.audit.record_scan(
+            &out.verdict,
+            out.score,
+            out.category.clone(),
+            out.category_confidence,
+            &mode_label,
+            &source_url,
+            out.chunks_scanned,
+            out.total_chunks,
+            out.prompt_tokens,
+            out.latency_ms,
+            worst_snippet,
+        );
         Ok(out)
     })
     .await

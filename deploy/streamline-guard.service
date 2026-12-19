@@ -4,10 +4,12 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-# Set STREAMLINE_GUARD_HOST in %h/.config/streamline-guard/env to bind explicit
-# loopback / Tailscale / private LAN IP(s), e.g.:
+# Set STREAMLINE_GUARD_HOST (and optionally STREAMLINE_GUARD_AUDIT_LOG and
+# STREAMLINE_GUARD_API_KEY) in %h/.config/streamline-guard/env (chmod 0600), e.g.:
 #   STREAMLINE_GUARD_HOST=127.0.0.1
 #   STREAMLINE_GUARD_HOST=100.x.y.z,192.168.x.y
+#   STREAMLINE_GUARD_AUDIT_LOG=/home/<user>/.local/share/streamline-guard/audit.jsonl
+#   STREAMLINE_GUARD_API_KEY=<strong-random-token>
 ExecStart=%h/.local/bin/streamline-guard --model-dir %h/models/nemotron-3.5-decision-8b-nvfp4 --max-seq-len 8192 serve --port 18960
 Restart=on-failure
 RestartSec=5

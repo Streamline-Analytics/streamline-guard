@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>streamline-guard — Live Decision Monitor</title>
+<style>
+  :root {
+    --bg: #0b1020;
+    --panel: #11182c;
+    --panel-2: #162038;
+    --border: #22304f;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --cyan: #22d3ee;
+    --green: #10b981;
+    --amber: #f59e0b;
+    --red: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.45;
+  }
+  .wrap { max-width: 1220px; margin: 0 auto; padding: 20px 20px 48px; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; padding-bottom: 16px; border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .dot {
+    width: 10px; height: 10px; border-radius: 50%; background: var(--green);
+    box-shadow: 0 0 10px var(--green);
+  }
+  .dot.err { background: var(--red); box-shadow: 0 0 10px var(--red); }
+  h1 { margin: 0; font-size: 20px; letter-spacing: -0.01em; }
+  .sub { font-size: 12px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  button, input[type="search"], input[type="password"] {
+    background: var(--panel); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 7px 12px; font-size: 13px;
+  }
+  button { cursor: pointer; transition: border-color .15s, background .15s; }
+  button:hover { border-color: var(--cyan); background: var(--panel-2); }
+  button.active { border-color: var(--cyan); background: rgba(34,211,238,0.14); color: #fff; }
+  .hidden { display: none !important; }
+  .kpis {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 12px; margin: 18px 0;
+  }
+  .kpi {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    padding: 14px 16px;
+  }
+  .kpi-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .kpi-val { font-size: 26px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .kpi-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .c-red { color: var(--red); }
+  .c-amber { color: var(--amber); }
+  .c-green { color: var(--green); }
+  .c-cyan { color: var(--cyan); }
+  .toolbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; margin-bottom: 14px;
+  }
+  .pills { display: flex; flex-wrap: wrap; gap: 6px; }
+  .search { min-width: 260px; flex: 1; max-width: 380px; }
+  .auth-box {
+    display: none; background: var(--panel); border: 1px solid var(--amber);
+    border-radius: 10px; padding: 12px 14px; margin-bottom: 14px;
+    align-items: center; gap: 10px; flex-wrap: wrap;
+  }
+  .auth-box.show { display: flex; }
+  .auth-err { font-size: 12px; color: #fca5a5; }
+  .events { display: flex; flex-direction: column; gap: 10px; }
+  .ev {
+    background: var(--panel); border: 1px solid var(--border);
+    border-left: 4px solid var(--green); border-radius: 10px; padding: 12px 14px;
+  }
+  .ev.v-block { border-left-color: var(--red); background: linear-gradient(90deg, rgba(239,68,68,0.07), var(--panel) 30%); }
+  .ev.v-flag { border-left-color: var(--amber); background: linear-gradient(90deg, rgba(245,158,11,0.07), var(--panel) 30%); }
+  .ev-top {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .ev-left { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .badge {
+    font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em;
+    padding: 2px 8px; border-radius: 999px; border: 1px solid transparent;
+  }
+  .b-block { background: rgba(239,68,68,0.18); color: #fca5a5; border-color: rgba(239,68,68,0.45); }
+  .b-flag { background: rgba(245,158,11,0.18); color: #fcd34d; border-color: rgba(245,158,11,0.45); }
+  .b-safe { background: rgba(16,185,129,0.16); color: #6ee7b7; border-color: rgba(16,185,129,0.4); }
+  .pill {
+    font-size: 11px; padding: 2px 8px; border-radius: 6px;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--text);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    unicode-bidi: isolate;
+  }
+  .pill.cat { color: #fca5a5; border-color: rgba(239,68,68,0.35); }
+  .score {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px; font-weight: 600; color: var(--cyan);
+  }
+  .meta {
+    font-size: 12px; color: var(--muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .src {
+    margin-top: 6px; font-size: 13px; color: #cbd5e1;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    word-break: break-all;
+    unicode-bidi: isolate;
+  }
+  .snippet {
+    margin: 8px 0 0; padding: 10px 12px; background: #070b16;
+    border: 1px solid var(--border); border-radius: 8px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px; color: #f8fafc; white-space: pre-wrap; word-break: break-word;
+    max-height: 150px; overflow-y: auto;
+    unicode-bidi: isolate;
+  }
+  .empty {
+    text-align: center; padding: 36px 16px; color: var(--muted);
+    background: var(--panel); border: 1px dashed var(--border); border-radius: 12px;
+  }
+  footer {
+    margin-top: 22px; font-size: 12px; color: var(--muted);
+    display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <div id="statusDot" class="dot"></div>
+      <div>
+        <h1>streamline-guard</h1>
+        <div id="headerSub" class="sub">Connecting to guard engine…</div>
+      </div>
+    </div>
+    <div class="controls">
+      <button id="autoBtn" class="active" type="button">Auto-refresh: 5s</button>
+      <button id="refreshBtn" type="button">Refresh</button>
+      <button id="clearKeyBtn" class="hidden" type="button">Lock</button>
+    </div>
+  </header>
+
+  <div id="authBox" class="auth-box">
+    <span class="meta">Bearer API key required:</span>
+    <input id="apiKeyInput" type="password" placeholder="STREAMLINE_GUARD_API_KEY" autocomplete="off">
+    <button id="saveKeyBtn" type="button">Unlock</button>
+    <span id="authErr" class="auth-err"></span>
+  </div>
+
+  <section class="kpis">
+    <div class="kpi">
+      <div class="kpi-label">Session Scans</div>
+      <div id="kTotal" class="kpi-val">—</div>
+      <div id="kUptime" class="kpi-sub">since restart · uptime —</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Blocked (Session)</div>
+      <div id="kBlock" class="kpi-val c-red">—</div>
+      <div id="kBlockHist" class="kpi-sub">in history: —</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Flagged (Session)</div>
+      <div id="kFlag" class="kpi-val c-amber">—</div>
+      <div id="kFlagHist" class="kpi-sub">in history: —</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Safe (Session)</div>
+      <div id="kSafe" class="kpi-val c-green">—</div>
+      <div id="kSafeHist" class="kpi-sub">in history: —</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Avg Latency</div>
+      <div id="kLat" class="kpi-val c-cyan">—</div>
+      <div id="kVram" class="kpi-sub">VRAM —</div>
+    </div>
+  </section>
+
+  <div class="toolbar">
+    <div class="pills" id="filterPills">
+      <button type="button" data-filter="all" class="active">All</button>
+      <button type="button" data-filter="alerts">Blocked &amp; Flagged</button>
+      <button type="button" data-filter="block">Blocked</button>
+      <button type="button" data-filter="flag">Flagged</button>
+      <button type="button" data-filter="safe">Safe</button>
+    </div>
+    <input id="searchInput" class="search" type="search" placeholder="Filter by source, mode, category, or snippet…">
+  </div>
+
+  <main id="eventsList" class="events">
+    <div class="empty">Loading recent guard decisions…</div>
+  </main>
+
+  <footer>
+    <span id="persistInfo">Audit log: —</span>
+    <span id="lastUpdated">Last updated: —</span>
+  </footer>
+</div>
+
+<script src="/dashboard.js"></script>
+</body>
+</html>
