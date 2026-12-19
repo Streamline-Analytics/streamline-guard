@@ -1,16 +1,14 @@
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#include <cuda_fp4.h>
 #include <cublas_v2.h>
+#include <cublasLt.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
-
-// Standard NVIDIA ModelOpt / Blackwell FP4 E2M1 lookup table (sign bit 3, exp 2:1, mantissa 0)
-__device__ __constant__ float E2M1_LUT[16] = {
-     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
-};
+#include <new>
+#include <unordered_map>
 
 static inline int calc_grid_blocks(int64_t total_work, int threads) {
     int64_t blocks = (total_work + threads - 1) / threads;
@@ -18,54 +16,174 @@ static inline int calc_grid_blocks(int64_t total_work, int threads) {
     return (int)blocks;
 }
 
+// NVIDIA Blackwell 128x4 scale factor swizzle for cuBLASLt VEC16_UE4M3.
+// Logical scale matrix [rows, k_blocks] (rows padded to 128, k_blocks padded to 4).
+__host__ __device__ __forceinline__ size_t swizzled_scale_offset(int r, int c, int k_blocks_padded) {
+    int r_tile = r >> 7;          // r / 128
+    int c_tile = c >> 2;          // c / 4
+    int r_in = r & 127;           // r % 128
+    int grp = r_in & 31;          // r_in % 32
+    int sub = r_in >> 5;          // r_in / 32 (0..3)
+    int c_in = c & 3;             // c % 4
+    size_t tiles_per_row = (size_t)(k_blocks_padded >> 2);
+    size_t tile_idx = (size_t)r_tile * tiles_per_row + (size_t)c_tile;
+    return tile_idx * 512 + (size_t)grp * 16 + (size_t)sub * 4 + (size_t)c_in;
+}
+
 // ---------------------------------------------------------------------------
-// 1. Dequantization kernels: packed FP8 / NVFP4 weights -> shared BF16 scratch
+// 1. Dynamic Activation Quantization: BF16 -> FP8 E4M3 / Swizzled NVFP4 E2M1
+//    100% GPU-resident (zero host-device syncs!).
 // ---------------------------------------------------------------------------
 
-__global__ void dequant_fp8_to_bf16_kernel(
-    const __nv_fp8_e4m3* __restrict__ w_fp8,
-    float weight_scale,
-    __nv_bfloat16* __restrict__ out_bf16,
+__device__ __forceinline__ float warp_reduce_max(float val) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float other = __shfl_down_sync(0xffffffff, val, offset);
+        if (isnan(other) || other > val) val = other;
+    }
+    return val;
+}
+
+__global__ void absmax_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    uint32_t* __restrict__ out_absmax_bits,
     int64_t numel
 ) {
+    float local_max = 0.0f;
     int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     int64_t stride = (int64_t)gridDim.x * blockDim.x;
     for (int64_t i = idx; i < numel; i += stride) {
-        float v = (float)w_fp8[i] * weight_scale;
-        out_bf16[i] = __float2bfloat16(v);
+        float v = fabsf(__bfloat162float(x[i]));
+        if (isnan(v) || v > local_max) local_max = v;
+    }
+
+    local_max = warp_reduce_max(local_max);
+    __shared__ float smem[32];
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    if (lane == 0) smem[warp] = local_max;
+    __syncthreads();
+
+    if (warp == 0) {
+        int num_warps = blockDim.x >> 5;
+        float val = (lane < num_warps) ? smem[lane] : 0.0f;
+        val = warp_reduce_max(val);
+        if (lane == 0) {
+            // For non-negative IEEE-754 floats (including +Inf and quiet NaN 0x7fc00000),
+            // unsigned integer max preserves numeric ordering and propagates Inf/NaN.
+            uint32_t bits = isnan(val) ? 0x7fc00000u : __float_as_uint(val);
+            atomicMax(out_absmax_bits, bits);
+        }
     }
 }
 
-__global__ void dequant_nvfp4_to_bf16_kernel(
-    const uint8_t* __restrict__ w_u8,            // [out_dim, in_dim / 2]
-    const __nv_fp8_e4m3* __restrict__ w_scale,   // [out_dim, in_dim / 16]
-    float weight_scale_2,
-    __nv_bfloat16* __restrict__ out_bf16,        // [out_dim, in_dim]
-    int out_dim,
+__global__ void quant_bf16_to_fp8_kernel(
+    const __nv_bfloat16* __restrict__ x,        // [seq_len, in_dim]
+    const uint32_t* __restrict__ absmax_bits,   // [1]
+    __nv_fp8_e4m3* __restrict__ out_fp8,        // [m_pad, in_dim]
+    float* __restrict__ out_act_scale,          // [1]
+    int seq_len,
+    int m_pad,
     int in_dim
 ) {
-    int half_in = in_dim >> 1;
-    int scale_cols = in_dim >> 4;
-    int64_t total_bytes = (int64_t)out_dim * half_in;
+    float absmax = __uint_as_float(*absmax_bits);
+    float scale = isfinite(absmax) ? fmaxf(absmax / 448.0f, 1e-12f) : NAN;
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        *out_act_scale = scale;
+    }
+    float inv_scale = 1.0f / scale;
+
+    int64_t active_numel = (int64_t)seq_len * in_dim;
+    int64_t total_numel = (int64_t)m_pad * in_dim;
     int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    __nv_fp8_e4m3 zero_fp8 = __nv_fp8_e4m3(0.0f);
 
-    for (int64_t b = idx; b < total_bytes; b += stride) {
-        int row = (int)(b / half_in);
-        int byte_col = (int)(b % half_in);
-        int col0 = byte_col << 1;
-        int blk = col0 >> 4; // block of 16 elements along in_dim
-
-        uint8_t packed = w_u8[b];
-        float s = (float)w_scale[(int64_t)row * scale_cols + blk] * weight_scale_2;
-
-        float v0 = E2M1_LUT[packed & 0x0F] * s;
-        float v1 = E2M1_LUT[(packed >> 4) & 0x0F] * s;
-
-        int64_t out_base = (int64_t)row * in_dim + col0;
-        out_bf16[out_base]     = __float2bfloat16(v0);
-        out_bf16[out_base + 1] = __float2bfloat16(v1);
+    for (int64_t i = idx; i < total_numel; i += stride) {
+        if (i < active_numel) {
+            float v = __bfloat162float(x[i]) * inv_scale;
+            out_fp8[i] = __nv_fp8_e4m3(v);
+        } else {
+            out_fp8[i] = zero_fp8;
+        }
     }
+}
+
+__global__ void quant_bf16_to_nvfp4_swizzled_kernel(
+    const __nv_bfloat16* __restrict__ x,          // [seq_len, in_dim]
+    const uint32_t* __restrict__ absmax_bits,     // [1]
+    uint8_t* __restrict__ out_fp4,                // [m_pad, in_dim / 2]
+    __nv_fp8_e4m3* __restrict__ out_scales_sw,    // [m_pad, k_blocks_pad] swizzled 128x4
+    float* __restrict__ out_act_scale_2,          // [1]
+    int seq_len,
+    int m_pad,
+    int in_dim
+) {
+    float absmax = __uint_as_float(*absmax_bits);
+    float s2 = isfinite(absmax) ? fmaxf(absmax / (6.0f * 448.0f), 1e-12f) : NAN;
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        *out_act_scale_2 = s2;
+    }
+
+    int k_blocks = in_dim >> 4;
+    int k_blocks_pad = (k_blocks + 3) & ~3;
+    int half_in = in_dim >> 1;
+    int64_t total_blocks = (int64_t)m_pad * k_blocks_pad;
+
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    __nv_fp8_e4m3 zero_fp8 = __nv_fp8_e4m3(0.0f);
+
+    for (int64_t b_idx = idx; b_idx < total_blocks; b_idx += stride) {
+        int m = (int)(b_idx / k_blocks_pad);
+        int blk = (int)(b_idx % k_blocks_pad);
+        size_t sw_off = swizzled_scale_offset(m, blk, k_blocks_pad);
+
+        if (m >= seq_len || blk >= k_blocks) {
+            out_scales_sw[sw_off] = zero_fp8;
+            if (blk < k_blocks) {
+                uint8_t* dst = out_fp4 + (int64_t)m * half_in + blk * 8;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) dst[j] = 0;
+            }
+            continue;
+        }
+
+        const __nv_bfloat16* src = x + (int64_t)m * in_dim + (blk << 4);
+        float vals[16];
+        float blk_max = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            float v = __bfloat162float(src[j]);
+            vals[j] = v;
+            float av = fabsf(v);
+            if (isnan(av) || av > blk_max) blk_max = av;
+        }
+
+        float raw_blk_scale = (isfinite(blk_max) && isfinite(s2))
+            ? fminf(blk_max / (6.0f * s2), 448.0f)
+            : NAN;
+        __nv_fp8_e4m3 blk_scale_fp8 = __nv_fp8_e4m3(raw_blk_scale);
+        out_scales_sw[sw_off] = blk_scale_fp8;
+
+        float eff_scale = (float)blk_scale_fp8 * s2;
+        float inv_eff = (eff_scale > 0.0f) ? (1.0f / eff_scale) : 0.0f;
+
+        uint8_t* dst = out_fp4 + (int64_t)m * half_in + blk * 8;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float2 pair = make_float2(vals[2 * j] * inv_eff, vals[2 * j + 1] * inv_eff);
+            dst[j] = (uint8_t)__nv_cvt_float2_to_fp4x2(pair, __NV_E2M1, cudaRoundNearest);
+        }
+    }
+}
+
+__global__ void compute_nvfp4_alpha_beta_kernel(
+    const float* __restrict__ d_act_scale_2,
+    float weight_scale_2,
+    float* __restrict__ d_alpha_beta // [0]=alpha, [1]=beta(0.0f)
+) {
+    d_alpha_beta[0] = (*d_act_scale_2) * weight_scale_2;
+    d_alpha_beta[1] = 0.0f;
 }
 
 // ---------------------------------------------------------------------------
@@ -148,7 +266,6 @@ __global__ void yarn_rope_l4_kernel(
     int half = head_dim >> 1;
     int total_heads = num_q_heads + num_kv_heads;
 
-    // Llama-4 query attention scaling: 1 + beta * ln(1 + floor(pos / orig_max_pos))
     float q_scale = 1.0f;
     if (l4_beta != 0.0f) {
         float bucket = floorf((float)pos / orig_max_pos);
@@ -187,14 +304,6 @@ __global__ void yarn_rope_l4_kernel(
 
 // ---------------------------------------------------------------------------
 // 4. Q-Tiled Warp-per-Query Bidirectional GQA FlashAttention (head_dim == 128)
-//
-//    Each block has ATTN_BLOCK_Q = 8 warps (256 threads), handling 8 query
-//    tokens simultaneously while sharing K/V tiles (ATTN_TILE_K = 16) in
-//    shared memory (only 8 KiB smem -> high SM occupancy, zero register spill).
-//    Each warp (32 lanes) owns 1 query token (4 elements of head_dim=128 per lane)
-//    and computes Q*K^T dot products via pure warp-shuffle allreduce with ZERO
-//    __syncthreads() inside the key tile loop.
-//    Propagates NaN explicitly (fails closed) instead of silently zeroing.
 // ---------------------------------------------------------------------------
 
 #define ATTN_BLOCK_Q 8
@@ -210,9 +319,9 @@ __global__ void bidirectional_flash_attn_d128_kernel(
     int num_kv_heads,
     float sm_scale
 ) {
-    int tid = threadIdx.x;            // 0..255
-    int warp = tid >> 5;              // 0..7 (query index within block)
-    int lane = tid & 31;              // 0..31 (owns d = lane*4 .. lane*4+3)
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
 
     int q_pos = blockIdx.x * ATTN_BLOCK_Q + warp;
     int qh = blockIdx.y;
@@ -238,14 +347,13 @@ __global__ void bidirectional_flash_attn_d128_kernel(
     __shared__ __nv_bfloat16 k_smem[ATTN_TILE_K][128];
     __shared__ __nv_bfloat16 v_smem[ATTN_TILE_K][128];
 
-    int load_row_off = tid >> 7;      // 0 or 1 (256 threads load 2 rows of 128 in parallel)
-    int load_col = tid & 127;         // 0..127
+    int load_row_off = tid >> 7;
+    int load_col = tid & 127;
 
     for (int k_start = 0; k_start < seq_len; k_start += ATTN_TILE_K) {
         int tile_len = seq_len - k_start;
         if (tile_len > ATTN_TILE_K) tile_len = ATTN_TILE_K;
 
-        // Cooperative load of K and V tile (2 rows per step)
         for (int t = load_row_off; t < tile_len; t += 2) {
             int64_t kv_off = ((int64_t)(k_start + t) * num_kv_heads + kvh) * 128 + load_col;
             k_smem[t][load_col] = k[kv_off];
@@ -257,7 +365,6 @@ __global__ void bidirectional_flash_attn_d128_kernel(
             float scores[ATTN_TILE_K];
             float tile_max = m_max;
 
-            // Warp-local Q*K^T dot products: ZERO __syncthreads()!
             for (int t = 0; t < tile_len; ++t) {
                 float p = q0 * __bfloat162float(k_smem[t][d_base + 0])
                         + q1 * __bfloat162float(k_smem[t][d_base + 1])
@@ -293,7 +400,6 @@ __global__ void bidirectional_flash_attn_d128_kernel(
     if (q_valid) {
         int64_t out_off = ((int64_t)q_pos * num_q_heads + qh) * 128 + d_base;
         if (!isfinite(l_sum) || l_sum <= 0.0f) {
-            // Propagate NaN explicitly so host fails closed instead of silently zeroing corrupted heads.
             __nv_bfloat16 nan_bf16 = __float2bfloat16(NAN);
             out[out_off + 0] = nan_bf16;
             out[out_off + 1] = nan_bf16;
@@ -343,22 +449,117 @@ __global__ void residual_add_bf16_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// 6. C FFI exports for Rust
+// 6. cuBLASLt Cached Heuristic Engine (FP8 E4M3 & Blackwell NVFP4 VEC16_UE4M3)
+// ---------------------------------------------------------------------------
+
+struct AlgoKey {
+    int kind; // 0 = FP8, 1 = NVFP4
+    int m_pad;
+    int n;
+    int k;
+    bool operator==(const AlgoKey& o) const {
+        return kind == o.kind && m_pad == o.m_pad && n == o.n && k == o.k;
+    }
+};
+
+struct AlgoKeyHash {
+    size_t operator()(const AlgoKey& x) const {
+        size_t h = (size_t)x.kind;
+        h = h * 1315423911u ^ (size_t)x.m_pad;
+        h = h * 1315423911u ^ (size_t)x.n;
+        h = h * 1315423911u ^ (size_t)x.k;
+        return h;
+    }
+};
+
+struct CachedAlgo {
+    cublasLtMatmulAlgo_t algo;
+    size_t workspace_size;
+};
+
+struct SgCudaCtx {
+    cublasLtHandle_t lt;
+    std::unordered_map<AlgoKey, CachedAlgo, AlgoKeyHash> algo_cache;
+};
+
+static int get_or_cache_algo(
+    SgCudaCtx* ctx,
+    const AlgoKey& key,
+    cublasLtMatmulDesc_t desc,
+    cublasLtMatrixLayout_t layB,
+    cublasLtMatrixLayout_t layA,
+    cublasLtMatrixLayout_t layC,
+    size_t ws_bytes,
+    cublasLtMatmulAlgo_t* out_algo
+) {
+    auto it = ctx->algo_cache.find(key);
+    if (it != ctx->algo_cache.end() && it->second.workspace_size <= ws_bytes) {
+        *out_algo = it->second.algo;
+        return 0;
+    }
+    cublasLtMatmulPreference_t pref = nullptr;
+    cublasStatus_t st = cublasLtMatmulPreferenceCreate(&pref);
+    if (st != CUBLAS_STATUS_SUCCESS) return 10000 + (int)st;
+    st = cublasLtMatmulPreferenceSetAttribute(
+        pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes)
+    );
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        cublasLtMatmulPreferenceDestroy(pref);
+        return 10000 + (int)st;
+    }
+    cublasLtMatmulHeuristicResult_t heur = {};
+    int ret_algos = 0;
+    st = cublasLtMatmulAlgoGetHeuristic(
+        ctx->lt, desc, layB, layA, layC, layC, pref, 1, &heur, &ret_algos
+    );
+    cublasLtMatmulPreferenceDestroy(pref);
+    if (st != CUBLAS_STATUS_SUCCESS) return 10000 + (int)st;
+    if (ret_algos == 0 || heur.state != CUBLAS_STATUS_SUCCESS || heur.workspaceSize > ws_bytes) {
+        return 10099; // No supported heuristic algorithm available
+    }
+
+    // Cap cache size to prevent unbounded growth across arbitrary seq_len buckets.
+    // Never let std::bad_alloc unwind across the extern "C" boundary.
+    try {
+        if (ctx->algo_cache.size() >= 1024) {
+            ctx->algo_cache.clear();
+        }
+        ctx->algo_cache[key] = CachedAlgo{heur.algo, heur.workspaceSize};
+    } catch (...) {
+        // Proceed uncached on host OOM rather than unwinding across FFI.
+    }
+    *out_algo = heur.algo;
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// 7. C FFI exports for Rust
 // ---------------------------------------------------------------------------
 
 extern "C" {
 
-int sg_cuda_init(cublasHandle_t* out_handle) {
+int sg_cuda_init(void** out_ctx) {
     cudaError_t err = cudaSetDevice(0);
     if (err != cudaSuccess) return (int)err;
-    cublasStatus_t st = cublasCreate(out_handle);
-    if (st != CUBLAS_STATUS_SUCCESS) return 10000 + (int)st;
-    cublasSetMathMode(*out_handle, CUBLAS_DEFAULT_MATH);
+    SgCudaCtx* ctx = new (std::nothrow) SgCudaCtx();
+    if (!ctx) return (int)cudaErrorMemoryAllocation;
+    ctx->lt = nullptr;
+    cublasStatus_t st = cublasLtCreate(&ctx->lt);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        delete ctx;
+        return 10000 + (int)st;
+    }
+    *out_ctx = (void*)ctx;
     return 0;
 }
 
-void sg_cuda_destroy(cublasHandle_t handle) {
-    if (handle) cublasDestroy(handle);
+void sg_cuda_destroy(void* raw_ctx) {
+    if (!raw_ctx) return;
+    SgCudaCtx* ctx = (SgCudaCtx*)raw_ctx;
+    // Ensure all in-flight stream-0 kernels complete before destroying the cuBLASLt handle.
+    (void)cudaDeviceSynchronize();
+    if (ctx->lt) cublasLtDestroy(ctx->lt);
+    delete ctx;
 }
 
 int sg_cuda_malloc(void** ptr, size_t bytes) {
@@ -386,44 +587,259 @@ int sg_cuda_mem_info(size_t* free_bytes, size_t* total_bytes) {
     return (int)cudaMemGetInfo(free_bytes, total_bytes);
 }
 
-int sg_dequant_fp8_to_bf16(
-    const void* w_fp8,
-    float weight_scale,
-    void* out_bf16,
-    int64_t numel
+int sg_quant_bf16_to_fp8(
+    const void* x_bf16,
+    void* d_absmax_bits,
+    void* out_fp8,
+    void* out_act_scale,
+    int seq_len,
+    int m_pad,
+    int in_dim
 ) {
-    if (numel <= 0) return (int)cudaErrorInvalidValue;
+    if (seq_len <= 0 || m_pad < seq_len || in_dim <= 0 || (m_pad & 15) != 0) {
+        return (int)cudaErrorInvalidValue;
+    }
+    cudaError_t err = cudaMemsetAsync(d_absmax_bits, 0, sizeof(uint32_t), 0);
+    if (err != cudaSuccess) return (int)err;
+
+    int64_t active_numel = (int64_t)seq_len * in_dim;
     int threads = 256;
-    int blocks = calc_grid_blocks(numel, threads);
-    dequant_fp8_to_bf16_kernel<<<blocks, threads>>>(
-        (const __nv_fp8_e4m3*)w_fp8, weight_scale, (__nv_bfloat16*)out_bf16, numel
+    int blocks1 = calc_grid_blocks(active_numel, threads);
+    if (blocks1 > 1024) blocks1 = 1024;
+    absmax_bf16_kernel<<<blocks1, threads>>>(
+        (const __nv_bfloat16*)x_bf16, (uint32_t*)d_absmax_bits, active_numel
+    );
+    err = cudaGetLastError();
+    if (err != cudaSuccess) return (int)err;
+
+    int64_t total_numel = (int64_t)m_pad * in_dim;
+    int blocks2 = calc_grid_blocks(total_numel, threads);
+    quant_bf16_to_fp8_kernel<<<blocks2, threads>>>(
+        (const __nv_bfloat16*)x_bf16,
+        (const uint32_t*)d_absmax_bits,
+        (__nv_fp8_e4m3*)out_fp8,
+        (float*)out_act_scale,
+        seq_len,
+        m_pad,
+        in_dim
     );
     return (int)cudaGetLastError();
 }
 
-int sg_dequant_nvfp4_to_bf16(
-    const void* w_u8,
-    const void* w_scale,
-    float weight_scale_2,
-    void* out_bf16,
-    int out_dim,
+int sg_quant_bf16_to_nvfp4(
+    const void* x_bf16,
+    void* d_absmax_bits,
+    void* out_fp4,
+    void* out_scales_sw,
+    void* out_act_scale_2,
+    int seq_len,
+    int m_pad,
     int in_dim
 ) {
-    if (out_dim <= 0 || in_dim < 16 || (in_dim & 15) != 0) {
+    if (seq_len <= 0 || m_pad < seq_len || in_dim < 64 || (in_dim & 63) != 0 || (m_pad & 127) != 0) {
         return (int)cudaErrorInvalidValue;
     }
-    int64_t total_bytes = (int64_t)out_dim * (in_dim >> 1);
+    cudaError_t err = cudaMemsetAsync(d_absmax_bits, 0, sizeof(uint32_t), 0);
+    if (err != cudaSuccess) return (int)err;
+
+    int64_t active_numel = (int64_t)seq_len * in_dim;
     int threads = 256;
-    int blocks = calc_grid_blocks(total_bytes, threads);
-    dequant_nvfp4_to_bf16_kernel<<<blocks, threads>>>(
-        (const uint8_t*)w_u8,
-        (const __nv_fp8_e4m3*)w_scale,
-        weight_scale_2,
-        (__nv_bfloat16*)out_bf16,
-        out_dim,
+    int blocks1 = calc_grid_blocks(active_numel, threads);
+    if (blocks1 > 1024) blocks1 = 1024;
+    absmax_bf16_kernel<<<blocks1, threads>>>(
+        (const __nv_bfloat16*)x_bf16, (uint32_t*)d_absmax_bits, active_numel
+    );
+    err = cudaGetLastError();
+    if (err != cudaSuccess) return (int)err;
+
+    int k_blocks_pad = ((in_dim >> 4) + 3) & ~3;
+    int64_t total_blocks = (int64_t)m_pad * k_blocks_pad;
+    int blocks2 = calc_grid_blocks(total_blocks, threads);
+    quant_bf16_to_nvfp4_swizzled_kernel<<<blocks2, threads>>>(
+        (const __nv_bfloat16*)x_bf16,
+        (const uint32_t*)d_absmax_bits,
+        (uint8_t*)out_fp4,
+        (__nv_fp8_e4m3*)out_scales_sw,
+        (float*)out_act_scale_2,
+        seq_len,
+        m_pad,
         in_dim
     );
     return (int)cudaGetLastError();
+}
+
+// Native FP8 E4M3 x FP8 E4M3 -> BF16 Tensor Core GEMM via cuBLASLt
+// Row-major C[m_pad, n] = A[m_pad, k] * B[n, k]^T
+int sg_gemm_fp8_lt(
+    void* raw_ctx,
+    const void* a_fp8,
+    const void* d_act_scale,
+    const void* b_fp8,
+    const void* d_weight_scale,
+    void* c_bf16,
+    int m_pad,
+    int n,
+    int k,
+    void* workspace,
+    size_t ws_bytes
+) {
+    if (!raw_ctx || m_pad <= 0 || n <= 0 || k <= 0 || (m_pad & 15) != 0 || (n & 7) != 0 || (k & 15) != 0) {
+        return (int)cudaErrorInvalidValue;
+    }
+    SgCudaCtx* ctx = (SgCudaCtx*)raw_ctx;
+
+    cublasLtMatmulDesc_t desc = nullptr;
+    cublasLtMatrixLayout_t layB = nullptr, layA = nullptr, layC = nullptr;
+    cublasStatus_t st;
+    int rc = 0;
+
+    st = cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+    if (st != CUBLAS_STATUS_SUCCESS) { rc = 10000 + (int)st; goto cleanup; }
+
+    {
+        cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+        st = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+        if (st != CUBLAS_STATUS_SUCCESS) { rc = 10000 + (int)st; goto cleanup; }
+        st = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+        if (st != CUBLAS_STATUS_SUCCESS) { rc = 10000 + (int)st; goto cleanup; }
+        st = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &d_weight_scale, sizeof(d_weight_scale));
+        if (st != CUBLAS_STATUS_SUCCESS) { rc = 10000 + (int)st; goto cleanup; }
+        st = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &d_act_scale, sizeof(d_act_scale));
+        if (st != CUBLAS_STATUS_SUCCESS) { rc = 10000 + (int)st; goto cleanup; }
+    }
+
+    st = cublasLtMatrixLayoutCreate(&layB, CUDA_R_8F_E4M3, k, n, k);
+    if (st != CUBLAS_STATUS_SUCCESS) { rc = 10000 + (int)st; goto cleanup; }
+    st = cublasLtMatrixLayoutCreate(&layA, CUDA_R_8F_E4M3, k, m_pad, k);
+    if (st != CUBLAS_STATUS_SUCCESS) { rc = 10000 + (int)st; goto cleanup; }
+    st = cublasLtMatrixLayoutCreate(&layC, CUDA_R_16BF, n, m_pad, n);
+    if (st != CUBLAS_STATUS_SUCCESS) { rc = 10000 + (int)st; goto cleanup; }
+
+    {
+        cublasLtMatmulAlgo_t algo;
+        AlgoKey key{0, m_pad, n, k};
+        rc = get_or_cache_algo(ctx, key, desc, layB, layA, layC, ws_bytes, &algo);
+        if (rc != 0) goto cleanup;
+
+        const float alpha = 1.0f;
+        const float beta = 0.0f;
+        st = cublasLtMatmul(
+            ctx->lt, desc,
+            &alpha,
+            b_fp8, layB,
+            a_fp8, layA,
+            &beta,
+            c_bf16, layC,
+            c_bf16, layC,
+            &algo,
+            workspace, ws_bytes,
+            0
+        );
+        if (st != CUBLAS_STATUS_SUCCESS) rc = 10000 + (int)st;
+    }
+
+cleanup:
+    if (layC) cublasLtMatrixLayoutDestroy(layC);
+    if (layA) cublasLtMatrixLayoutDestroy(layA);
+    if (layB) cublasLtMatrixLayoutDestroy(layB);
+    if (desc) cublasLtMatmulDescDestroy(desc);
+    return rc;
+}
+
+// Native Blackwell NVFP4 E2M1 x NVFP4 E2M1 (VEC16_UE4M3) -> BF16 Tensor Core GEMM via cuBLASLt
+// Row-major C[m_pad, n] = A[m_pad, k] * B[n, k]^T
+int sg_gemm_nvfp4_lt(
+    void* raw_ctx,
+    const void* a_fp4,
+    const void* a_scales_sw,
+    const void* d_act_scale_2,
+    const void* b_fp4,
+    const void* b_scales_sw,
+    float weight_scale_2,
+    void* d_alpha_beta,
+    void* c_bf16,
+    int m_pad,
+    int n,
+    int k,
+    void* workspace,
+    size_t ws_bytes
+) {
+    if (!raw_ctx || m_pad <= 0 || n <= 0 || k < 64 || (k & 63) != 0 || (m_pad & 127) != 0 || (n & 127) != 0) {
+        return (int)cudaErrorInvalidValue;
+    }
+    SgCudaCtx* ctx = (SgCudaCtx*)raw_ctx;
+
+    compute_nvfp4_alpha_beta_kernel<<<1, 1>>>(
+        (const float*)d_act_scale_2, weight_scale_2, (float*)d_alpha_beta
+    );
+    cudaError_t cerr = cudaGetLastError();
+    if (cerr != cudaSuccess) return (int)cerr;
+
+    cublasLtMatmulDesc_t desc = nullptr;
+    cublasLtMatrixLayout_t layB = nullptr, layA = nullptr, layC = nullptr;
+    cublasStatus_t st;
+    int rc = 0;
+
+    st = cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+    if (st != CUBLAS_STATUS_SUCCESS) { rc = 10000 + (int)st; goto cleanup; }
+
+    {
+        cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+        cublasLtPointerMode_t pmode = CUBLASLT_POINTER_MODE_DEVICE;
+        cublasLtMatmulMatrixScale_t smode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+
+        st = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+        if (st != CUBLAS_STATUS_SUCCESS) { rc = 10000 + (int)st; goto cleanup; }
+        st = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+        if (st != CUBLAS_STATUS_SUCCESS) { rc = 10000 + (int)st; goto cleanup; }
+        st = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_POINTER_MODE, &pmode, sizeof(pmode));
+        if (st != CUBLAS_STATUS_SUCCESS) { rc = 10000 + (int)st; goto cleanup; }
+        st = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &smode, sizeof(smode));
+        if (st != CUBLAS_STATUS_SUCCESS) { rc = 10000 + (int)st; goto cleanup; }
+        st = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &smode, sizeof(smode));
+        if (st != CUBLAS_STATUS_SUCCESS) { rc = 10000 + (int)st; goto cleanup; }
+        st = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &b_scales_sw, sizeof(b_scales_sw));
+        if (st != CUBLAS_STATUS_SUCCESS) { rc = 10000 + (int)st; goto cleanup; }
+        st = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &a_scales_sw, sizeof(a_scales_sw));
+        if (st != CUBLAS_STATUS_SUCCESS) { rc = 10000 + (int)st; goto cleanup; }
+    }
+
+    st = cublasLtMatrixLayoutCreate(&layB, CUDA_R_4F_E2M1, k, n, k);
+    if (st != CUBLAS_STATUS_SUCCESS) { rc = 10000 + (int)st; goto cleanup; }
+    st = cublasLtMatrixLayoutCreate(&layA, CUDA_R_4F_E2M1, k, m_pad, k);
+    if (st != CUBLAS_STATUS_SUCCESS) { rc = 10000 + (int)st; goto cleanup; }
+    st = cublasLtMatrixLayoutCreate(&layC, CUDA_R_16BF, n, m_pad, n);
+    if (st != CUBLAS_STATUS_SUCCESS) { rc = 10000 + (int)st; goto cleanup; }
+
+    {
+        cublasLtMatmulAlgo_t algo;
+        AlgoKey key{1, m_pad, n, k};
+        rc = get_or_cache_algo(ctx, key, desc, layB, layA, layC, ws_bytes, &algo);
+        if (rc != 0) goto cleanup;
+
+        const float* d_alpha = (const float*)d_alpha_beta;
+        const float* d_beta = d_alpha + 1;
+        st = cublasLtMatmul(
+            ctx->lt, desc,
+            d_alpha,
+            b_fp4, layB,
+            a_fp4, layA,
+            d_beta,
+            c_bf16, layC,
+            c_bf16, layC,
+            &algo,
+            workspace, ws_bytes,
+            0
+        );
+        if (st != CUBLAS_STATUS_SUCCESS) rc = 10000 + (int)st;
+    }
+
+cleanup:
+    if (layC) cublasLtMatrixLayoutDestroy(layC);
+    if (layA) cublasLtMatrixLayoutDestroy(layA);
+    if (layB) cublasLtMatrixLayoutDestroy(layB);
+    if (desc) cublasLtMatmulDescDestroy(desc);
+    return rc;
 }
 
 int sg_rmsnorm_bf16(
@@ -519,36 +935,6 @@ int sg_residual_add_bf16(void* dst, const void* src, int64_t numel) {
         (__nv_bfloat16*)dst, (const __nv_bfloat16*)src, numel
     );
     return (int)cudaGetLastError();
-}
-
-// Row-major C[M, N] = A[M, K] * B[N, K]^T
-// In column-major cuBLAS: C_col[N, M] = B_col[K, N]^T * A_col[K, M]
-int sg_gemm_bf16(
-    cublasHandle_t handle,
-    const void* a_row_mk,
-    const void* b_row_nk,
-    void* c_row_mn,
-    int m,
-    int n,
-    int k
-) {
-    if (m <= 0 || n <= 0 || k <= 0) return (int)cudaErrorInvalidValue;
-    const float alpha = 1.0f;
-    const float beta = 0.0f;
-    cublasStatus_t st = cublasGemmEx(
-        handle,
-        CUBLAS_OP_T,
-        CUBLAS_OP_N,
-        n, m, k,
-        &alpha,
-        b_row_nk, CUDA_R_16BF, k,
-        a_row_mk, CUDA_R_16BF, k,
-        &beta,
-        c_row_mn, CUDA_R_16BF, n,
-        CUBLAS_COMPUTE_32F,
-        CUBLAS_GEMM_DEFAULT_TENSOR_OP
-    );
-    return (st == CUBLAS_STATUS_SUCCESS) ? 0 : (10000 + (int)st);
 }
 
 } // extern "C"

@@ -27,12 +27,15 @@ fn main() {
         .strip_prefix("sm_")
         .or_else(|| arch.strip_prefix("compute_"))
         .is_some_and(|num| {
-            let digits = num.strip_suffix('a').unwrap_or(num);
+            let digits = num
+                .strip_suffix('a')
+                .or_else(|| num.strip_suffix('f'))
+                .unwrap_or(num);
             !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
         });
     assert!(
         valid_arch,
-        "Invalid STREAMLINE_GUARD_CUDA_ARCH '{}': expected sm_<digits>[a] or compute_<digits>[a]",
+        "Invalid STREAMLINE_GUARD_CUDA_ARCH '{}': expected sm_<digits>[a|f] or compute_<digits>[a|f]",
         arch
     );
 
@@ -80,6 +83,7 @@ fn main() {
     println!("cargo:rustc-link-lib=static=nemotron_kernels");
     println!("cargo:rustc-link-search=native={}/lib64", cuda_home);
     println!("cargo:rustc-link-lib=cudart");
+    println!("cargo:rustc-link-lib=cublasLt");
     println!("cargo:rustc-link-lib=cublas");
     println!("cargo:rustc-link-lib=stdc++");
 }

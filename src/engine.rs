@@ -11,6 +11,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+const LT_WORKSPACE_BYTES: usize = 32 * 1024 * 1024; // 32 MiB cuBLASLt Tensor Core workspace
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DecisionResult {
     pub choice: String,
@@ -20,20 +22,47 @@ pub struct DecisionResult {
     pub latency_ms: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuantCache {
+    None,
+    Fp8 {
+        input_ptr: usize,
+        seq_len: usize,
+        m_pad: usize,
+        in_dim: usize,
+    },
+    Nvfp4 {
+        input_ptr: usize,
+        seq_len: usize,
+        m_pad: usize,
+        in_dim: usize,
+    },
+}
+
 struct ScratchBuffers {
-    /// Shared BF16 buffer for dequantizing the active linear weight (`[max_dim, hidden]`, 112 MiB).
-    w_dequant: DeviceBuf,
-    /// Residual stream `[max_seq, hidden]`
+    /// cuBLASLt Tensor Core workspace (32 MiB)
+    lt_workspace: DeviceBuf,
+    /// Quantized activation scratch (`[max_seq_pad, max_in]` FP8 or `[max_seq_pad, max_in/2]` NVFP4)
+    act_q: DeviceBuf,
+    /// Swizzled NVFP4 activation block scales (`[max_seq_pad, max_in / 16]` UE4M3)
+    act_scales_sw: DeviceBuf,
+    /// 4-byte device uint32 for absmax atomic reduction
+    d_absmax_bits: DeviceBuf,
+    /// 4-byte device float for FP8 `act_scale` or NVFP4 `act_scale_2`
+    d_act_scale: DeviceBuf,
+    /// 8-byte device float[2] for NVFP4 `[alpha, beta]`
+    d_alpha_beta: DeviceBuf,
+    /// Residual stream `[max_seq_pad, hidden]`
     x: DeviceBuf,
-    /// Normalized hidden / residual delta `[max_seq, hidden]`
+    /// Normalized hidden / residual delta `[max_seq_pad, hidden]`
     norm: DeviceBuf,
     /// Reusable wide buffer 1: Q during attention (`[seq, 4096]`), Gate during MLP (`[seq, 14336]`)
     wide1: DeviceBuf,
     /// Reusable wide buffer 2: AttnOut during attention (`[seq, 4096]`), Up during MLP (`[seq, 14336]`)
     wide2: DeviceBuf,
-    /// K buffer (`[max_seq, kv_dim]`)
+    /// K buffer (`[max_seq_pad, kv_dim]`)
     k: DeviceBuf,
-    /// V buffer (`[max_seq, kv_dim]`)
+    /// V buffer (`[max_seq_pad, kv_dim]`)
     v: DeviceBuf,
     /// Precomputed YaRN `inv_freq` (`[head_dim / 2]` F32)
     inv_freq: DeviceBuf,
@@ -42,30 +71,39 @@ struct ScratchBuffers {
 
 impl ScratchBuffers {
     fn alloc(cfg: &ModelConfig, max_seq_len: usize, inv_freq_host: &[f32]) -> Result<Self> {
-        let max_linear_elems = cfg
-            .intermediate_size
-            .max(cfg.hidden_size)
-            .checked_mul(cfg.hidden_size)
-            .ok_or_else(|| anyhow::anyhow!("w_dequant size overflow"))?;
-        let w_dequant = DeviceBuf::alloc(
-            max_linear_elems
-                .checked_mul(2)
-                .ok_or_else(|| anyhow::anyhow!("w_dequant byte size overflow"))?,
-        )?;
+        // Pad max_seq_len up to multiple of 128 for cuBLASLt NVFP4 VEC16_UE4M3 tile alignment
+        let max_seq_pad = ((max_seq_len + 127) / 128) * 128;
+        let max_in = cfg.intermediate_size.max(cfg.hidden_size);
+        let k_blocks_pad = ((max_in / 16) + 3) & !3;
 
-        let hidden_bytes = max_seq_len
+        let lt_workspace = DeviceBuf::alloc(LT_WORKSPACE_BYTES)?;
+        let act_q = DeviceBuf::alloc(
+            max_seq_pad
+                .checked_mul(max_in)
+                .ok_or_else(|| anyhow::anyhow!("act_q size overflow"))?,
+        )?;
+        let act_scales_sw = DeviceBuf::alloc(
+            max_seq_pad
+                .checked_mul(k_blocks_pad)
+                .ok_or_else(|| anyhow::anyhow!("act_scales_sw size overflow"))?,
+        )?;
+        let d_absmax_bits = DeviceBuf::alloc(16)?;
+        let d_act_scale = DeviceBuf::alloc(16)?;
+        let d_alpha_beta = DeviceBuf::alloc(16)?;
+
+        let hidden_bytes = max_seq_pad
             .checked_mul(cfg.hidden_size)
             .and_then(|v| v.checked_mul(2))
             .ok_or_else(|| anyhow::anyhow!("hidden scratch size overflow"))?;
-        let wide_bytes = max_seq_len
-            .checked_mul(cfg.intermediate_size.max(cfg.hidden_size))
+        let wide_bytes = max_seq_pad
+            .checked_mul(max_in)
             .and_then(|v| v.checked_mul(2))
             .ok_or_else(|| anyhow::anyhow!("wide scratch size overflow"))?;
         let kv_dim = cfg
             .num_key_value_heads
             .checked_mul(cfg.head_dim)
             .ok_or_else(|| anyhow::anyhow!("kv_dim overflow"))?;
-        let kv_bytes = max_seq_len
+        let kv_bytes = max_seq_pad
             .checked_mul(kv_dim)
             .and_then(|v| v.checked_mul(2))
             .ok_or_else(|| anyhow::anyhow!("kv scratch size overflow"))?;
@@ -83,7 +121,12 @@ impl ScratchBuffers {
             .collect();
         let inv_freq = DeviceBuf::from_host_bytes(&inv_freq_bytes)?;
 
-        let total_bytes = w_dequant.bytes()
+        let total_bytes = lt_workspace.bytes()
+            + act_q.bytes()
+            + act_scales_sw.bytes()
+            + d_absmax_bits.bytes()
+            + d_act_scale.bytes()
+            + d_alpha_beta.bytes()
             + x.bytes()
             + norm.bytes()
             + wide1.bytes()
@@ -93,7 +136,12 @@ impl ScratchBuffers {
             + inv_freq.bytes();
 
         Ok(Self {
-            w_dequant,
+            lt_workspace,
+            act_q,
+            act_scales_sw,
+            d_absmax_bits,
+            d_act_scale,
+            d_alpha_beta,
             x,
             norm,
             wide1,
@@ -107,7 +155,6 @@ impl ScratchBuffers {
 }
 
 pub struct DecisionEngine {
-    cuda: CudaContext,
     cfg: ModelConfig,
     weights: ModelWeights,
     prompt_builder: Arc<PromptBuilder>,
@@ -116,6 +163,15 @@ pub struct DecisionEngine {
     max_seq_len: usize,
     host_embed_staging: Vec<u8>,
     host_last_hidden_bytes: Vec<u8>,
+    // Declared last so GPU buffers drop before cublasLt handle destruction.
+    cuda: CudaContext,
+}
+
+impl Drop for DecisionEngine {
+    fn drop(&mut self) {
+        // Ensure all asynchronous GPU work completes before freeing weights, scratch, or cuBLASLt.
+        let _ = self.cuda.sync();
+    }
 }
 
 impl DecisionEngine {
@@ -154,7 +210,7 @@ impl DecisionEngine {
         let scratch = ScratchBuffers::alloc(&cfg, max_seq_len, &inv_freq_host)?;
 
         tracing::info!(
-            "Loaded Nemotron 3.5 Decision 8B in {:.2}s | layers={} (FP8={}, NVFP4={}) | VRAM: weights={:.1} MiB, scratch={:.1} MiB (max_seq={})",
+            "Loaded Nemotron 3.5 Decision 8B (native cuBLASLt FP8+NVFP4) in {:.2}s | layers={} (FP8={}, NVFP4={}) | VRAM: weights={:.1} MiB, scratch={:.1} MiB (max_seq={})",
             t0.elapsed().as_secs_f64(),
             cfg.num_hidden_layers,
             weights.fp8_count,
@@ -236,7 +292,7 @@ impl DecisionEngine {
         let l4_beta = self.cfg.rope_parameters.llama_4_scaling_beta as f32;
         let orig_max_pos = self.cfg.rope_parameters.original_max_position_embeddings as f32;
 
-        // 2. Run all 34 bidirectional Ministral 3 Transformer layers
+        // 2. Run all 34 bidirectional Ministral 3 Transformer layers using native cuBLASLt FP8 + NVFP4
         for layer in &self.weights.layers {
             self.cuda.rmsnorm_bf16(
                 &self.scratch.x,
@@ -247,29 +303,34 @@ impl DecisionEngine {
                 eps,
             )?;
 
+            // Reuse quantized `norm` across Q, K, V projections when they share precision
+            let mut qcache = QuantCache::None;
             project_linear(
                 &self.cuda,
                 &self.scratch.norm,
                 &layer.q_proj,
-                &self.scratch.w_dequant,
+                &self.scratch,
                 &self.scratch.wide1,
                 seq_len,
+                &mut qcache,
             )?;
             project_linear(
                 &self.cuda,
                 &self.scratch.norm,
                 &layer.k_proj,
-                &self.scratch.w_dequant,
+                &self.scratch,
                 &self.scratch.k,
                 seq_len,
+                &mut qcache,
             )?;
             project_linear(
                 &self.cuda,
                 &self.scratch.norm,
                 &layer.v_proj,
-                &self.scratch.w_dequant,
+                &self.scratch,
                 &self.scratch.v,
                 seq_len,
+                &mut qcache,
             )?;
 
             self.cuda.yarn_rope_l4(
@@ -296,13 +357,15 @@ impl DecisionEngine {
                 sm_scale,
             )?;
 
+            let mut o_cache = QuantCache::None;
             project_linear(
                 &self.cuda,
                 &self.scratch.wide2,
                 &layer.o_proj,
-                &self.scratch.w_dequant,
+                &self.scratch,
                 &self.scratch.norm,
                 seq_len,
+                &mut o_cache,
             )?;
             self.cuda
                 .residual_add_bf16(&self.scratch.x, &self.scratch.norm, seq_len * hidden)?;
@@ -316,21 +379,25 @@ impl DecisionEngine {
                 eps,
             )?;
 
+            // Reuse quantized `norm` across Gate and Up projections when they share precision
+            let mut mlp_cache = QuantCache::None;
             project_linear(
                 &self.cuda,
                 &self.scratch.norm,
                 &layer.gate_proj,
-                &self.scratch.w_dequant,
+                &self.scratch,
                 &self.scratch.wide1,
                 seq_len,
+                &mut mlp_cache,
             )?;
             project_linear(
                 &self.cuda,
                 &self.scratch.norm,
                 &layer.up_proj,
-                &self.scratch.w_dequant,
+                &self.scratch,
                 &self.scratch.wide2,
                 seq_len,
+                &mut mlp_cache,
             )?;
             self.cuda.swiglu_bf16(
                 &self.scratch.wide1,
@@ -339,13 +406,15 @@ impl DecisionEngine {
                 seq_len * inter,
             )?;
 
+            let mut down_cache = QuantCache::None;
             project_linear(
                 &self.cuda,
                 &self.scratch.wide1,
                 &layer.down_proj,
-                &self.scratch.w_dequant,
+                &self.scratch,
                 &self.scratch.norm,
                 seq_len,
+                &mut down_cache,
             )?;
             self.cuda
                 .residual_add_bf16(&self.scratch.x, &self.scratch.norm, seq_len * hidden)?;
@@ -441,10 +510,15 @@ fn project_linear(
     cuda: &CudaContext,
     input: &DeviceBuf,
     weight: &LinearWeight,
-    w_dequant: &DeviceBuf,
+    scratch: &ScratchBuffers,
     output: &DeviceBuf,
     seq_len: usize,
+    qcache: &mut QuantCache,
 ) -> Result<()> {
+    let input_ptr = input.as_ptr() as usize;
+    if input_ptr == output.as_ptr() as usize {
+        bail!("project_linear input and output buffers must not alias");
+    }
     match weight {
         LinearWeight::Fp8 {
             weight: w_fp8,
@@ -452,25 +526,78 @@ fn project_linear(
             out_dim,
             in_dim,
         } => {
-            cuda.dequant_fp8_to_bf16(w_fp8, *weight_scale, w_dequant, (*out_dim) * (*in_dim))?;
-            cuda.gemm_bf16(input, w_dequant, output, seq_len, *out_dim, *in_dim)
+            let m_pad = ((seq_len + 15) / 16) * 16;
+            let want = QuantCache::Fp8 {
+                input_ptr,
+                seq_len,
+                m_pad,
+                in_dim: *in_dim,
+            };
+            if *qcache != want {
+                cuda.quant_bf16_to_fp8(
+                    input,
+                    &scratch.d_absmax_bits,
+                    &scratch.act_q,
+                    &scratch.d_act_scale,
+                    seq_len,
+                    m_pad,
+                    *in_dim,
+                )?;
+                *qcache = want;
+            }
+            cuda.gemm_fp8_lt(
+                &scratch.act_q,
+                &scratch.d_act_scale,
+                w_fp8,
+                weight_scale,
+                output,
+                m_pad,
+                *out_dim,
+                *in_dim,
+                &scratch.lt_workspace,
+            )
         }
         LinearWeight::Nvfp4 {
-            weight: w_u8,
-            weight_scale,
+            weight: w_fp4,
+            weight_scale_sw,
             weight_scale_2,
             out_dim,
             in_dim,
         } => {
-            cuda.dequant_nvfp4_to_bf16(
-                w_u8,
-                weight_scale,
+            let m_pad = ((seq_len + 127) / 128) * 128;
+            let want = QuantCache::Nvfp4 {
+                input_ptr,
+                seq_len,
+                m_pad,
+                in_dim: *in_dim,
+            };
+            if *qcache != want {
+                cuda.quant_bf16_to_nvfp4(
+                    input,
+                    &scratch.d_absmax_bits,
+                    &scratch.act_q,
+                    &scratch.act_scales_sw,
+                    &scratch.d_act_scale,
+                    seq_len,
+                    m_pad,
+                    *in_dim,
+                )?;
+                *qcache = want;
+            }
+            cuda.gemm_nvfp4_lt(
+                &scratch.act_q,
+                &scratch.act_scales_sw,
+                &scratch.d_act_scale,
+                w_fp4,
+                weight_scale_sw,
                 *weight_scale_2,
-                w_dequant,
+                &scratch.d_alpha_beta,
+                output,
+                m_pad,
                 *out_dim,
                 *in_dim,
-            )?;
-            cuda.gemm_bf16(input, w_dequant, output, seq_len, *out_dim, *in_dim)
+                &scratch.lt_workspace,
+            )
         }
     }
 }

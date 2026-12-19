@@ -10,14 +10,14 @@ use std::path::Path;
 
 pub enum LinearWeight {
     Fp8 {
-        weight: DeviceBuf, // [out_dim, in_dim] F8_E4M3
-        weight_scale: f32,
+        weight: DeviceBuf,       // [out_dim, in_dim] F8_E4M3
+        weight_scale: DeviceBuf, // [1] F32 device scalar for cuBLASLt
         out_dim: usize,
         in_dim: usize,
     },
     Nvfp4 {
-        weight: DeviceBuf,       // [out_dim, in_dim / 2] U8
-        weight_scale: DeviceBuf, // [out_dim, in_dim / 16] F8_E4M3
+        weight: DeviceBuf,          // [out_dim, in_dim / 2] U8
+        weight_scale_sw: DeviceBuf, // [out_dim, in_dim / 16] F8_E4M3 swizzled 128x4 for cuBLASLt VEC16_UE4M3
         weight_scale_2: f32,
         out_dim: usize,
         in_dim: usize,
@@ -27,14 +27,53 @@ pub enum LinearWeight {
 impl LinearWeight {
     pub fn vram_bytes(&self) -> usize {
         match self {
-            LinearWeight::Fp8 { weight, .. } => weight.bytes(),
-            LinearWeight::Nvfp4 {
+            LinearWeight::Fp8 {
                 weight,
                 weight_scale,
                 ..
             } => weight.bytes() + weight_scale.bytes(),
+            LinearWeight::Nvfp4 {
+                weight,
+                weight_scale_sw,
+                ..
+            } => weight.bytes() + weight_scale_sw.bytes(),
         }
     }
+}
+
+/// Swizzle logical `[rows, k_blocks]` row-major `UE4M3` scale factors into NVIDIA Blackwell's
+/// `128x4` tile layout expected by `CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3`.
+pub fn swizzle_nvfp4_scales(raw: &[u8], rows: usize, k_blocks: usize) -> Result<Vec<u8>> {
+    if rows == 0 || k_blocks == 0 || rows % 128 != 0 || k_blocks % 4 != 0 {
+        bail!(
+            "NVFP4 swizzle requires non-zero rows ({}) % 128 == 0 and k_blocks ({}) % 4 == 0",
+            rows,
+            k_blocks
+        );
+    }
+    let expected = rows
+        .checked_mul(k_blocks)
+        .ok_or_else(|| anyhow::anyhow!("NVFP4 scale size overflow"))?;
+    if raw.len() != expected {
+        bail!("NVFP4 scale length {} != expected {}", raw.len(), expected);
+    }
+    let mut out = vec![0u8; expected];
+    let tiles_per_row = k_blocks / 4;
+    for r in 0..rows {
+        let r_tile = r >> 7;
+        let r_in = r & 127;
+        let grp = r_in & 31;
+        let sub = r_in >> 5;
+        let row_base = r * k_blocks;
+        for c in 0..k_blocks {
+            let c_tile = c >> 2;
+            let c_in = c & 3;
+            let tile_idx = r_tile * tiles_per_row + c_tile;
+            let dst = tile_idx * 512 + grp * 16 + sub * 4 + c_in;
+            out[dst] = raw[row_base + c];
+        }
+    }
+    Ok(out)
 }
 
 pub struct TransformerLayerWeights {
@@ -160,7 +199,7 @@ impl ModelWeights {
         // 3. Upload final RMSNorm
         let final_norm = upload_bf16_1d(&st, "model.norm.weight", cfg.hidden_size)?;
 
-        // 4. Upload all 34 transformer layers (packed FP8 / NVFP4)
+        // 4. Upload all 34 transformer layers (native FP8 + pre-swizzled Blackwell NVFP4)
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         let mut fp8_count = 0usize;
@@ -329,8 +368,8 @@ fn read_scalar_f32(st: &SafeTensors<'_>, name: &str) -> Result<f32> {
         );
     }
     let val = f32::from_le_bytes(t.data()[0..4].try_into().unwrap());
-    if !val.is_finite() || val == 0.0 {
-        bail!("Invalid non-finite or zero scale in {name}: {val}");
+    if !val.is_finite() || val <= 0.0 {
+        bail!("Invalid non-finite or non-positive scale in {name}: {val}");
     }
     Ok(val)
 }
@@ -350,6 +389,13 @@ fn upload_linear(
 
     match w.dtype() {
         Dtype::F8_E4M3 => {
+            if out_dim == 0 || out_dim % 8 != 0 || in_dim == 0 || in_dim % 16 != 0 {
+                bail!(
+                    "FP8 layer {w_name} requires out_dim ({}) % 8 == 0 and in_dim ({}) % 16 == 0",
+                    out_dim,
+                    in_dim
+                );
+            }
             if w.shape() != [out_dim, in_dim] {
                 bail!(
                     "Unexpected FP8 shape for {w_name}: {:?} != [{}, {}]",
@@ -358,8 +404,9 @@ fn upload_linear(
                     in_dim
                 );
             }
-            let weight_scale = read_scalar_f32(st, &format!("{prefix}.weight_scale"))?;
+            let ws_val = read_scalar_f32(st, &format!("{prefix}.weight_scale"))?;
             let weight = DeviceBuf::from_host_bytes(w.data())?;
+            let weight_scale = DeviceBuf::from_host_bytes(&ws_val.to_le_bytes())?;
             *fp8_count += 1;
             Ok(LinearWeight::Fp8 {
                 weight,
@@ -369,8 +416,12 @@ fn upload_linear(
             })
         }
         Dtype::U8 => {
-            if in_dim < 16 || in_dim % 16 != 0 {
-                bail!("NVFP4 in_dim {in_dim} must be >= 16 and divisible by 16");
+            if out_dim < 128 || out_dim % 128 != 0 || in_dim < 64 || in_dim % 64 != 0 {
+                bail!(
+                    "NVFP4 layer {w_name} requires out_dim ({}) % 128 == 0 and in_dim ({}) % 64 == 0",
+                    out_dim,
+                    in_dim
+                );
             }
             if w.shape() != [out_dim, in_dim / 2] {
                 bail!(
@@ -384,27 +435,55 @@ fn upload_linear(
             let ws = st
                 .tensor(&ws_name)
                 .with_context(|| format!("Missing {ws_name}"))?;
-            if ws.dtype() != Dtype::F8_E4M3 || ws.shape() != [out_dim, in_dim / 16] {
+            let k_blocks = in_dim / 16;
+            if ws.dtype() != Dtype::F8_E4M3 || ws.shape() != [out_dim, k_blocks] {
                 bail!(
                     "Unexpected NVFP4 scale {ws_name}: {:?} {:?} != F8_E4M3 [{}, {}]",
                     ws.dtype(),
                     ws.shape(),
                     out_dim,
-                    in_dim / 16
+                    k_blocks
+                );
+            }
+            if let Some(bad) = ws.data().iter().copied().find(|&b| b >= 0x7F) {
+                bail!(
+                    "Invalid NVFP4 UE4M3 scale byte 0x{bad:02X} in {ws_name} (expected unsigned non-NaN 0x00..=0x7E)"
                 );
             }
             let weight_scale_2 = read_scalar_f32(st, &format!("{prefix}.weight_scale_2"))?;
+            let swizzled = swizzle_nvfp4_scales(ws.data(), out_dim, k_blocks)?;
             let weight = DeviceBuf::from_host_bytes(w.data())?;
-            let weight_scale = DeviceBuf::from_host_bytes(ws.data())?;
+            let weight_scale_sw = DeviceBuf::from_host_bytes(&swizzled)?;
             *nvfp4_count += 1;
             Ok(LinearWeight::Nvfp4 {
                 weight,
-                weight_scale,
+                weight_scale_sw,
                 weight_scale_2,
                 out_dim,
                 in_dim,
             })
         }
         other => bail!("Unsupported linear weight dtype {:?} for {}", other, w_name),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swizzle_nvfp4_scales_is_bijection() {
+        let rows = 256;
+        let kb = 8;
+        let mut raw = vec![0u8; rows * kb];
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let sw = swizzle_nvfp4_scales(&raw, rows, kb).expect("swizzle");
+        assert_eq!(sw.len(), raw.len());
+        // Sum of bytes must match identically (bijective permutation)
+        let s1: usize = raw.iter().map(|&b| b as usize).sum();
+        let s2: usize = sw.iter().map(|&b| b as usize).sum();
+        assert_eq!(s1, s2);
     }
 }

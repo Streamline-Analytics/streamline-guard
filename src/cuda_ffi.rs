@@ -6,15 +6,9 @@ use std::ptr::NonNull;
 mod raw {
     use std::ffi::c_void;
 
-    #[repr(C)]
-    pub struct CublasContext {
-        _private: [u8; 0],
-    }
-    pub type CublasHandle = *mut CublasContext;
-
     extern "C" {
-        pub fn sg_cuda_init(out_handle: *mut CublasHandle) -> i32;
-        pub fn sg_cuda_destroy(handle: CublasHandle);
+        pub fn sg_cuda_init(out_ctx: *mut *mut c_void) -> i32;
+        pub fn sg_cuda_destroy(ctx: *mut c_void);
         pub fn sg_cuda_malloc(ptr: *mut *mut c_void, bytes: usize) -> i32;
         pub fn sg_cuda_free(ptr: *mut c_void) -> i32;
         pub fn sg_cuda_memcpy_h2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
@@ -22,20 +16,56 @@ mod raw {
         pub fn sg_cuda_sync() -> i32;
         pub fn sg_cuda_mem_info(free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
 
-        pub fn sg_dequant_fp8_to_bf16(
-            w_fp8: *const c_void,
-            weight_scale: f32,
-            out_bf16: *mut c_void,
-            numel: i64,
+        pub fn sg_quant_bf16_to_fp8(
+            x_bf16: *const c_void,
+            d_absmax_bits: *mut c_void,
+            out_fp8: *mut c_void,
+            out_act_scale: *mut c_void,
+            seq_len: i32,
+            m_pad: i32,
+            in_dim: i32,
         ) -> i32;
 
-        pub fn sg_dequant_nvfp4_to_bf16(
-            w_u8: *const c_void,
-            w_scale: *const c_void,
-            weight_scale_2: f32,
-            out_bf16: *mut c_void,
-            out_dim: i32,
+        pub fn sg_quant_bf16_to_nvfp4(
+            x_bf16: *const c_void,
+            d_absmax_bits: *mut c_void,
+            out_fp4: *mut c_void,
+            out_scales_sw: *mut c_void,
+            out_act_scale_2: *mut c_void,
+            seq_len: i32,
+            m_pad: i32,
             in_dim: i32,
+        ) -> i32;
+
+        pub fn sg_gemm_fp8_lt(
+            ctx: *mut c_void,
+            a_fp8: *const c_void,
+            d_act_scale: *const c_void,
+            b_fp8: *const c_void,
+            d_weight_scale: *const c_void,
+            c_bf16: *mut c_void,
+            m_pad: i32,
+            n: i32,
+            k: i32,
+            workspace: *mut c_void,
+            ws_bytes: usize,
+        ) -> i32;
+
+        pub fn sg_gemm_nvfp4_lt(
+            ctx: *mut c_void,
+            a_fp4: *const c_void,
+            a_scales_sw: *const c_void,
+            d_act_scale_2: *const c_void,
+            b_fp4: *const c_void,
+            b_scales_sw: *const c_void,
+            weight_scale_2: f32,
+            d_alpha_beta: *mut c_void,
+            c_bf16: *mut c_void,
+            m_pad: i32,
+            n: i32,
+            k: i32,
+            workspace: *mut c_void,
+            ws_bytes: usize,
         ) -> i32;
 
         pub fn sg_rmsnorm_bf16(
@@ -79,16 +109,6 @@ mod raw {
         ) -> i32;
 
         pub fn sg_residual_add_bf16(dst: *mut c_void, src: *const c_void, numel: i64) -> i32;
-
-        pub fn sg_gemm_bf16(
-            handle: CublasHandle,
-            a_row_mk: *const c_void,
-            b_row_nk: *const c_void,
-            c_row_mn: *mut c_void,
-            m: i32,
-            n: i32,
-            k: i32,
-        ) -> i32;
     }
 }
 
@@ -96,8 +116,10 @@ mod raw {
 fn check_cuda(code: i32, op: &str) -> Result<()> {
     if code == 0 {
         Ok(())
+    } else if code == 10099 {
+        bail!("cuBLASLt found no supported heuristic algorithm during {}", op)
     } else if code >= 10000 {
-        bail!("cuBLAS error {} during {}", code - 10000, op)
+        bail!("cuBLASLt error {} during {}", code - 10000, op)
     } else {
         bail!("CUDA error {} during {}", code, op)
     }
@@ -146,7 +168,6 @@ pub struct DeviceBuf {
     bytes: usize,
 }
 
-// DeviceBuf owns an exclusive CUDA allocation and is only accessed behind Mutex<DecisionEngine>.
 unsafe impl Send for DeviceBuf {}
 
 impl DeviceBuf {
@@ -254,10 +275,10 @@ impl Drop for DeviceBuf {
     }
 }
 
-/// CUDA device + cuBLAS handle wrapper with bounds-checked safe wrappers.
+/// CUDA device + cuBLASLt cached heuristic context with bounds-checked safe wrappers.
 pub struct CudaContext {
     #[cfg(not(feature = "cpu_stub"))]
-    cublas: raw::CublasHandle,
+    ctx: *mut c_void,
 }
 
 unsafe impl Send for CudaContext {}
@@ -265,10 +286,10 @@ unsafe impl Send for CudaContext {}
 impl CudaContext {
     #[cfg(not(feature = "cpu_stub"))]
     pub fn new() -> Result<Self> {
-        let mut handle: raw::CublasHandle = std::ptr::null_mut();
-        let rc = unsafe { raw::sg_cuda_init(&mut handle) };
+        let mut ctx: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe { raw::sg_cuda_init(&mut ctx) };
         check_cuda(rc, "sg_cuda_init")?;
-        Ok(Self { cublas: handle })
+        Ok(Self { ctx })
     }
 
     #[cfg(feature = "cpu_stub")]
@@ -302,69 +323,240 @@ impl CudaContext {
     }
 
     #[cfg(not(feature = "cpu_stub"))]
-    pub fn dequant_fp8_to_bf16(
+    #[allow(clippy::too_many_arguments)]
+    pub fn quant_bf16_to_fp8(
         &self,
-        w_fp8: &DeviceBuf,
-        weight_scale: f32,
-        out_bf16: &DeviceBuf,
-        numel: usize,
+        x_bf16: &DeviceBuf,
+        d_absmax_bits: &DeviceBuf,
+        out_fp8: &DeviceBuf,
+        out_act_scale: &DeviceBuf,
+        seq_len: usize,
+        m_pad: usize,
+        in_dim: usize,
     ) -> Result<()> {
-        check_buf_bytes(w_fp8, numel, "w_fp8")?;
-        check_buf_bytes(out_bf16, checked_mul2(numel, 2)?, "out_bf16")?;
+        check_buf_bytes(x_bf16, checked_mul3(seq_len, in_dim, 2)?, "qfp8.x")?;
+        check_buf_bytes(d_absmax_bits, 4, "qfp8.absmax")?;
+        check_buf_bytes(out_fp8, checked_mul2(m_pad, in_dim)?, "qfp8.out")?;
+        check_buf_bytes(out_act_scale, 4, "qfp8.scale")?;
         let rc = unsafe {
-            raw::sg_dequant_fp8_to_bf16(
-                w_fp8.as_ptr(),
-                weight_scale,
-                out_bf16.as_mut_ptr(),
-                to_i64(numel, "numel")?,
+            raw::sg_quant_bf16_to_fp8(
+                x_bf16.as_ptr(),
+                d_absmax_bits.as_mut_ptr(),
+                out_fp8.as_mut_ptr(),
+                out_act_scale.as_mut_ptr(),
+                to_i32(seq_len, "seq_len")?,
+                to_i32(m_pad, "m_pad")?,
+                to_i32(in_dim, "in_dim")?,
             )
         };
-        check_cuda(rc, "sg_dequant_fp8_to_bf16")
+        check_cuda(rc, "sg_quant_bf16_to_fp8")
     }
 
     #[cfg(feature = "cpu_stub")]
-    pub fn dequant_fp8_to_bf16(&self, _: &DeviceBuf, _: f32, _: &DeviceBuf, _: usize) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn quant_bf16_to_fp8(
+        &self,
+        _: &DeviceBuf,
+        _: &DeviceBuf,
+        _: &DeviceBuf,
+        _: &DeviceBuf,
+        _: usize,
+        _: usize,
+        _: usize,
+    ) -> Result<()> {
         bail!("cpu_stub")
     }
 
     #[cfg(not(feature = "cpu_stub"))]
-    pub fn dequant_nvfp4_to_bf16(
+    #[allow(clippy::too_many_arguments)]
+    pub fn quant_bf16_to_nvfp4(
         &self,
-        w_u8: &DeviceBuf,
-        w_scale: &DeviceBuf,
-        weight_scale_2: f32,
-        out_bf16: &DeviceBuf,
-        out_dim: usize,
+        x_bf16: &DeviceBuf,
+        d_absmax_bits: &DeviceBuf,
+        out_fp4: &DeviceBuf,
+        out_scales_sw: &DeviceBuf,
+        out_act_scale_2: &DeviceBuf,
+        seq_len: usize,
+        m_pad: usize,
         in_dim: usize,
     ) -> Result<()> {
-        if in_dim < 16 || in_dim % 16 != 0 {
-            bail!("NVFP4 in_dim {} must be >= 16 and divisible by 16", in_dim);
+        if seq_len == 0 || m_pad < seq_len || m_pad % 128 != 0 || in_dim < 64 || in_dim % 64 != 0 {
+            bail!(
+                "Invalid NVFP4 quant dims: seq_len={}, m_pad={} (%128), in_dim={} (%64, >=64)",
+                seq_len,
+                m_pad,
+                in_dim
+            );
         }
-        check_buf_bytes(w_u8, checked_mul2(out_dim, in_dim / 2)?, "w_u8")?;
-        check_buf_bytes(w_scale, checked_mul2(out_dim, in_dim / 16)?, "w_scale")?;
-        check_buf_bytes(out_bf16, checked_mul3(out_dim, in_dim, 2)?, "out_bf16")?;
+        let k_blocks_pad = ((in_dim / 16) + 3) & !3;
+        check_buf_bytes(x_bf16, checked_mul3(seq_len, in_dim, 2)?, "qfp4.x")?;
+        check_buf_bytes(d_absmax_bits, 4, "qfp4.absmax")?;
+        check_buf_bytes(out_fp4, checked_mul2(m_pad, in_dim / 2)?, "qfp4.out")?;
+        check_buf_bytes(out_scales_sw, checked_mul2(m_pad, k_blocks_pad)?, "qfp4.scales")?;
+        check_buf_bytes(out_act_scale_2, 4, "qfp4.scale2")?;
         let rc = unsafe {
-            raw::sg_dequant_nvfp4_to_bf16(
-                w_u8.as_ptr(),
-                w_scale.as_ptr(),
-                weight_scale_2,
-                out_bf16.as_mut_ptr(),
-                to_i32(out_dim, "out_dim")?,
+            raw::sg_quant_bf16_to_nvfp4(
+                x_bf16.as_ptr(),
+                d_absmax_bits.as_mut_ptr(),
+                out_fp4.as_mut_ptr(),
+                out_scales_sw.as_mut_ptr(),
+                out_act_scale_2.as_mut_ptr(),
+                to_i32(seq_len, "seq_len")?,
+                to_i32(m_pad, "m_pad")?,
                 to_i32(in_dim, "in_dim")?,
             )
         };
-        check_cuda(rc, "sg_dequant_nvfp4_to_bf16")
+        check_cuda(rc, "sg_quant_bf16_to_nvfp4")
     }
 
     #[cfg(feature = "cpu_stub")]
-    pub fn dequant_nvfp4_to_bf16(
+    #[allow(clippy::too_many_arguments)]
+    pub fn quant_bf16_to_nvfp4(
         &self,
+        _: &DeviceBuf,
+        _: &DeviceBuf,
+        _: &DeviceBuf,
+        _: &DeviceBuf,
+        _: &DeviceBuf,
+        _: usize,
+        _: usize,
+        _: usize,
+    ) -> Result<()> {
+        bail!("cpu_stub")
+    }
+
+    #[cfg(not(feature = "cpu_stub"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_fp8_lt(
+        &self,
+        a_fp8: &DeviceBuf,
+        d_act_scale: &DeviceBuf,
+        b_fp8: &DeviceBuf,
+        d_weight_scale: &DeviceBuf,
+        c_bf16: &DeviceBuf,
+        m_pad: usize,
+        n: usize,
+        k: usize,
+        workspace: &DeviceBuf,
+    ) -> Result<()> {
+        if m_pad == 0 || n == 0 || k == 0 || m_pad % 16 != 0 || n % 8 != 0 || k % 16 != 0 {
+            bail!(
+                "Invalid FP8 GEMM alignment: m_pad={} (%16), n={} (%8), k={} (%16)",
+                m_pad,
+                n,
+                k
+            );
+        }
+        check_buf_bytes(a_fp8, checked_mul2(m_pad, k)?, "fp8.a")?;
+        check_buf_bytes(d_act_scale, 4, "fp8.sa")?;
+        check_buf_bytes(b_fp8, checked_mul2(n, k)?, "fp8.b")?;
+        check_buf_bytes(d_weight_scale, 4, "fp8.sb")?;
+        check_buf_bytes(c_bf16, checked_mul3(m_pad, n, 2)?, "fp8.c")?;
+        let rc = unsafe {
+            raw::sg_gemm_fp8_lt(
+                self.ctx,
+                a_fp8.as_ptr(),
+                d_act_scale.as_ptr(),
+                b_fp8.as_ptr(),
+                d_weight_scale.as_ptr(),
+                c_bf16.as_mut_ptr(),
+                to_i32(m_pad, "m_pad")?,
+                to_i32(n, "n")?,
+                to_i32(k, "k")?,
+                workspace.as_mut_ptr(),
+                workspace.bytes(),
+            )
+        };
+        check_cuda(rc, "sg_gemm_fp8_lt")
+    }
+
+    #[cfg(feature = "cpu_stub")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_fp8_lt(
+        &self,
+        _: &DeviceBuf,
+        _: &DeviceBuf,
+        _: &DeviceBuf,
+        _: &DeviceBuf,
+        _: &DeviceBuf,
+        _: usize,
+        _: usize,
+        _: usize,
+        _: &DeviceBuf,
+    ) -> Result<()> {
+        bail!("cpu_stub")
+    }
+
+    #[cfg(not(feature = "cpu_stub"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_nvfp4_lt(
+        &self,
+        a_fp4: &DeviceBuf,
+        a_scales_sw: &DeviceBuf,
+        d_act_scale_2: &DeviceBuf,
+        b_fp4: &DeviceBuf,
+        b_scales_sw: &DeviceBuf,
+        weight_scale_2: f32,
+        d_alpha_beta: &DeviceBuf,
+        c_bf16: &DeviceBuf,
+        m_pad: usize,
+        n: usize,
+        k: usize,
+        workspace: &DeviceBuf,
+    ) -> Result<()> {
+        if m_pad == 0 || n == 0 || k < 64 || m_pad % 128 != 0 || n % 128 != 0 || k % 64 != 0 {
+            bail!(
+                "Invalid NVFP4 GEMM alignment: m_pad={} (%128), n={} (%128), k={} (%64, >=64)",
+                m_pad,
+                n,
+                k
+            );
+        }
+        let k_blocks_pad = ((k / 16) + 3) & !3;
+        check_buf_bytes(a_fp4, checked_mul2(m_pad, k / 2)?, "fp4.a")?;
+        check_buf_bytes(a_scales_sw, checked_mul2(m_pad, k_blocks_pad)?, "fp4.sa")?;
+        check_buf_bytes(d_act_scale_2, 4, "fp4.sa2")?;
+        check_buf_bytes(b_fp4, checked_mul2(n, k / 2)?, "fp4.b")?;
+        check_buf_bytes(b_scales_sw, checked_mul2(n, k_blocks_pad)?, "fp4.sb")?;
+        check_buf_bytes(d_alpha_beta, 8, "fp4.alpha_beta")?;
+        check_buf_bytes(c_bf16, checked_mul3(m_pad, n, 2)?, "fp4.c")?;
+        let rc = unsafe {
+            raw::sg_gemm_nvfp4_lt(
+                self.ctx,
+                a_fp4.as_ptr(),
+                a_scales_sw.as_ptr(),
+                d_act_scale_2.as_ptr(),
+                b_fp4.as_ptr(),
+                b_scales_sw.as_ptr(),
+                weight_scale_2,
+                d_alpha_beta.as_mut_ptr(),
+                c_bf16.as_mut_ptr(),
+                to_i32(m_pad, "m_pad")?,
+                to_i32(n, "n")?,
+                to_i32(k, "k")?,
+                workspace.as_mut_ptr(),
+                workspace.bytes(),
+            )
+        };
+        check_cuda(rc, "sg_gemm_nvfp4_lt")
+    }
+
+    #[cfg(feature = "cpu_stub")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_nvfp4_lt(
+        &self,
+        _: &DeviceBuf,
+        _: &DeviceBuf,
+        _: &DeviceBuf,
         _: &DeviceBuf,
         _: &DeviceBuf,
         _: f32,
         _: &DeviceBuf,
+        _: &DeviceBuf,
         _: usize,
         _: usize,
+        _: usize,
+        _: &DeviceBuf,
     ) -> Result<()> {
         bail!("cpu_stub")
     }
@@ -559,56 +751,13 @@ impl CudaContext {
     pub fn residual_add_bf16(&self, _: &DeviceBuf, _: &DeviceBuf, _: usize) -> Result<()> {
         bail!("cpu_stub")
     }
-
-    /// Row-major `C[m, n] = A[m, k] * B[n, k]^T`
-    #[cfg(not(feature = "cpu_stub"))]
-    #[allow(clippy::too_many_arguments)]
-    pub fn gemm_bf16(
-        &self,
-        a: &DeviceBuf,
-        b: &DeviceBuf,
-        c: &DeviceBuf,
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> Result<()> {
-        check_buf_bytes(a, checked_mul3(m, k, 2)?, "gemm.a")?;
-        check_buf_bytes(b, checked_mul3(n, k, 2)?, "gemm.b")?;
-        check_buf_bytes(c, checked_mul3(m, n, 2)?, "gemm.c")?;
-        let rc = unsafe {
-            raw::sg_gemm_bf16(
-                self.cublas,
-                a.as_ptr(),
-                b.as_ptr(),
-                c.as_mut_ptr(),
-                to_i32(m, "m")?,
-                to_i32(n, "n")?,
-                to_i32(k, "k")?,
-            )
-        };
-        check_cuda(rc, "sg_gemm_bf16")
-    }
-
-    #[cfg(feature = "cpu_stub")]
-    #[allow(clippy::too_many_arguments)]
-    pub fn gemm_bf16(
-        &self,
-        _: &DeviceBuf,
-        _: &DeviceBuf,
-        _: &DeviceBuf,
-        _: usize,
-        _: usize,
-        _: usize,
-    ) -> Result<()> {
-        bail!("cpu_stub")
-    }
 }
 
 impl Drop for CudaContext {
     fn drop(&mut self) {
         #[cfg(not(feature = "cpu_stub"))]
         unsafe {
-            raw::sg_cuda_destroy(self.cublas);
+            raw::sg_cuda_destroy(self.ctx);
         }
     }
 }
