@@ -1,0 +1,29 @@
+[package]
+name = "streamline-guard"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Pure-Rust + CUDA 13 single-binary inference engine for NVIDIA Nemotron 3.5 Decision 8B (NVFP4/FP8/BF16) and indirect prompt-injection firewall"
+
+[features]
+default = []
+cpu_stub = []
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+half = "2"
+memmap2 = "0.9"
+safetensors = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

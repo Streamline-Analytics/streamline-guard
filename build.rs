@@ -1,0 +1,85 @@
+use std::env;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn main() {
+    println!("cargo:rerun-if-changed=cuda/kernels.cu");
+    println!("cargo:rerun-if-env-changed=CUDA_HOME");
+    println!("cargo:rerun-if-env-changed=STREAMLINE_GUARD_CUDA_ARCH");
+
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os != "linux" {
+        // Allow `cargo check` / unit tests of prompt/config/server logic on macOS without CUDA.
+        println!("cargo:rustc-cfg=feature=\"cpu_stub\"");
+        return;
+    }
+
+    let cuda_home = env::var("CUDA_HOME").unwrap_or_else(|_| "/usr/local/cuda".to_string());
+    let nvcc = PathBuf::from(&cuda_home).join("bin/nvcc");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
+    let obj_path = out_dir.join("kernels.o");
+    let lib_path = out_dir.join("libnemotron_kernels.a");
+
+    // DGX Spark is Blackwell GB10 (sm_121). Default compiles sm_120 SASS + compute_120 PTX
+    // (portable across Blackwell sm_120/sm_121 without relying on unstable arch flags).
+    let arch = env::var("STREAMLINE_GUARD_CUDA_ARCH").unwrap_or_else(|_| "sm_120".to_string());
+    let valid_arch = arch
+        .strip_prefix("sm_")
+        .or_else(|| arch.strip_prefix("compute_"))
+        .is_some_and(|num| {
+            let digits = num.strip_suffix('a').unwrap_or(num);
+            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+        });
+    assert!(
+        valid_arch,
+        "Invalid STREAMLINE_GUARD_CUDA_ARCH '{}': expected sm_<digits>[a] or compute_<digits>[a]",
+        arch
+    );
+
+    let gencode = if arch == "sm_120" {
+        vec![
+            "-gencode".to_string(),
+            "arch=compute_120,code=sm_120".to_string(),
+            "-gencode".to_string(),
+            "arch=compute_120,code=compute_120".to_string(),
+        ]
+    } else {
+        vec![format!("-arch={arch}")]
+    };
+
+    // NOTE: Intentionally omit `--use_fast_math` so YaRN RoPE `cosf`/`sinf` keep IEEE range
+    // reduction accuracy at long sequence lengths (up to 131K tokens) and softmax/RMSNorm keep
+    // IEEE division/denormal semantics.
+    let mut cmd = Command::new(&nvcc);
+    cmd.args([
+        "-O3",
+        "-Xcompiler",
+        "-fPIC",
+        "-std=c++17",
+        "-c",
+        "cuda/kernels.cu",
+        "-o",
+    ])
+    .arg(&obj_path)
+    .args(&gencode);
+
+    let status = cmd
+        .status()
+        .unwrap_or_else(|e| panic!("Failed to invoke nvcc at {}: {e}", nvcc.display()));
+    assert!(status.success(), "nvcc failed compiling cuda/kernels.cu");
+
+    let ar_status = Command::new("ar")
+        .args(["crus"])
+        .arg(&lib_path)
+        .arg(&obj_path)
+        .status()
+        .expect("Failed to run ar");
+    assert!(ar_status.success(), "ar failed creating libnemotron_kernels.a");
+
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static=nemotron_kernels");
+    println!("cargo:rustc-link-search=native={}/lib64", cuda_home);
+    println!("cargo:rustc-link-lib=cudart");
+    println!("cargo:rustc-link-lib=cublas");
+    println!("cargo:rustc-link-lib=stdc++");
+}
