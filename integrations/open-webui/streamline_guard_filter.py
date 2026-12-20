@@ -1,10 +1,12 @@
 """
 title: Streamline Guard (Nemotron 3.5 Decision 8B)
 author: Streamline Analytics
-version: 0.2.0
-description: Scans retrieved RAG/web <context> blocks and tool outputs (strict indirect prompt-injection mode) plus user prompts (direct jailbreak/exfil mode) via streamline-guard before reaching your upstream LLM. Fails open on transport timeouts; never fails open on HTTP 413.
+version: 0.3.0
+description: Scans retrieved RAG/web <context> blocks, current-turn tool outputs (strict indirect prompt-injection mode), and current-turn user prompts (direct jailbreak/exfil mode) via streamline-guard before reaching your upstream LLM. Caches cleared chunks, scans head/mid/tail windows on very large attachments instead of hard-blocking legitimate users (configurable via reject_oversized), and fails open on transport timeouts.
 """
 
+from collections import OrderedDict
+import hashlib
 import math
 import re
 import sys
@@ -19,8 +21,9 @@ _CONTEXT_OPEN_RE = re.compile(r"<context\b[^>]*>", re.IGNORECASE)
 _CONTEXT_CLOSE_RE = re.compile(r"</context\s*>", re.IGNORECASE)
 _WINDOW_CHARS = 32_000
 _OVERLAP_CHARS = 2_000
-_MAX_WINDOWS = 8
+_MAX_WINDOWS = 16
 _MAX_GUARD_RESP_BYTES = 65_536
+_SAFE_CACHE_MAX = 512
 
 
 def _log(msg: str) -> None:
@@ -65,23 +68,36 @@ def _extract_context_blocks(text: str) -> tuple[list[str], str]:
     return ([ctx] if ctx else []), remainder
 
 
-def _split_windows(text: str) -> list[str]:
+def _split_windows(text: str, *, reject_oversized: bool = False) -> list[str]:
     text = text.strip()
     if not text:
         return []
     if len(text) <= _WINDOW_CHARS:
         return [text]
     step = max(1, _WINDOW_CHARS - _OVERLAP_CHARS)
-    windows: list[str] = []
-    pos = 0
-    while pos < len(text):
-        if len(windows) >= _MAX_WINDOWS:
-            raise ValueError("Blocked by Streamline Guard: content exceeds full-coverage scan limit.")
-        end = min(len(text), pos + _WINDOW_CHARS)
-        windows.append(text[pos:end])
-        if end >= len(text):
-            break
-        pos += step
+    max_full_chars = _WINDOW_CHARS + (_MAX_WINDOWS - 1) * step
+    if len(text) <= max_full_chars:
+        windows: list[str] = []
+        pos = 0
+        while pos < len(text):
+            end = min(len(text), pos + _WINDOW_CHARS)
+            windows.append(text[pos:end])
+            if end >= len(text):
+                break
+            pos += step
+        return windows
+
+    if reject_oversized:
+        raise ValueError("Blocked by Streamline Guard: content exceeds full-coverage scan limit.")
+
+    # Very large document (e.g. uploaded CSV/financial workbook): sample evenly across
+    # head, middle, and tail up to _MAX_WINDOWS so legitimate users aren't hard-blocked.
+    _log(f"oversized content ({len(text)} chars > {max_full_chars}); sampling {_MAX_WINDOWS} head/mid/tail windows")
+    windows = []
+    max_start = len(text) - _WINDOW_CHARS
+    for i in range(_MAX_WINDOWS):
+        pos = round(i * max_start / (_MAX_WINDOWS - 1))
+        windows.append(text[pos : pos + _WINDOW_CHARS])
     return windows
 
 
@@ -115,19 +131,50 @@ class Filter:
             le=60.0,
             description="Guard request timeout in seconds (fail-open on timeout)",
         )
+        reject_oversized: bool = Field(
+            default=False,
+            description="If true, hard-block prompts/attachments larger than full-coverage scan budget instead of head/mid/tail sampling",
+        )
 
     def __init__(self) -> None:
         self.valves = self.Valves()
+        self._safe_cache: OrderedDict[str, bool] = OrderedDict()
+
+    def _cache_key(self, mode: str, text: str, flag_t: float, block_t: float) -> str:
+        h = hashlib.sha256()
+        h.update(f"{mode}:{flag_t:.3f}:{block_t:.3f}:".encode())
+        h.update(text.encode("utf-8", "replace"))
+        return h.hexdigest()
+
+    def _is_cached_safe(self, key: str) -> bool:
+        if key in self._safe_cache:
+            self._safe_cache.move_to_end(key)
+            return True
+        return False
+
+    def _mark_cached_safe(self, key: str) -> None:
+        self._safe_cache[key] = True
+        self._safe_cache.move_to_end(key)
+        while len(self._safe_cache) > _SAFE_CACHE_MAX:
+            self._safe_cache.popitem(last=False)
 
     def _collect_segments(self, body: dict) -> list[tuple[str, str]]:
         messages = body.get("messages")
         if not isinstance(messages, list) or not messages:
             return []
 
+        # Earlier turns were already screened on the turn they arrived; scan system <context>
+        # blocks (where Open WebUI injects RAG/web context for this turn) plus everything after
+        # the last assistant turn (current user prompt + current-turn tool outputs).
+        last_assistant_idx = -1
+        for i, msg in enumerate(messages):
+            if isinstance(msg, dict) and str(msg.get("role") or "").lower() == "assistant":
+                last_assistant_idx = i
+
         untrusted_data_parts: list[str] = []
         user_parts: list[str] = []
 
-        for msg in messages:
+        for i, msg in enumerate(messages):
             if not isinstance(msg, dict):
                 continue
             role = str(msg.get("role") or "").lower()
@@ -137,23 +184,25 @@ class Filter:
                 for chunk in raw_parts:
                     ctxs, _ = _extract_context_blocks(chunk)
                     untrusted_data_parts.extend(ctxs)
-            elif role in ("tool", "function"):
-                _extract_recursive(msg.get("content"), untrusted_data_parts, untrusted_data_parts, in_tool=True)
-            elif role == "user":
-                plain_parts: list[str] = []
-                _extract_recursive(msg.get("content"), untrusted_data_parts, plain_parts, in_tool=False)
-                for chunk in plain_parts:
-                    ctxs, rem = _extract_context_blocks(chunk)
-                    untrusted_data_parts.extend(ctxs)
-                    if rem:
-                        user_parts.append(rem)
+            elif i > last_assistant_idx:
+                if role in ("tool", "function"):
+                    _extract_recursive(msg.get("content"), untrusted_data_parts, untrusted_data_parts, in_tool=True)
+                elif role == "user":
+                    plain_parts: list[str] = []
+                    _extract_recursive(msg.get("content"), untrusted_data_parts, plain_parts, in_tool=False)
+                    for chunk in plain_parts:
+                        ctxs, rem = _extract_context_blocks(chunk)
+                        untrusted_data_parts.extend(ctxs)
+                        if rem:
+                            user_parts.append(rem)
 
+        reject_oversized = bool(self.valves.reject_oversized)
         segments: list[tuple[str, str]] = []
         if untrusted_data_parts:
-            for w in _split_windows("\n\n".join(untrusted_data_parts)):
+            for w in _split_windows("\n\n".join(untrusted_data_parts), reject_oversized=reject_oversized):
                 segments.append(("web_content", w))
         if user_parts:
-            for w in _split_windows("\n\n".join(user_parts)):
+            for w in _split_windows("\n\n".join(user_parts), reject_oversized=reject_oversized):
                 segments.append(("user_prompt", w))
         return segments
 
@@ -169,6 +218,10 @@ class Filter:
         emitter: Optional[Callable[[dict], Awaitable[None]]],
         depth: int = 0,
     ) -> None:
+        cache_key = self._cache_key(mode, text, flag_t, block_t)
+        if depth == 0 and self._is_cached_safe(cache_key):
+            return
+
         try:
             resp = await client.post(
                 url,
@@ -192,8 +245,10 @@ class Filter:
                 await self._scan_one(client, url, headers, mode, text[: mid + ov], flag_t, block_t, emitter, depth + 1)
                 await self._scan_one(client, url, headers, mode, text[max(0, mid - ov) :], flag_t, block_t, emitter, depth + 1)
                 return
-            _log(f"REJECT-413 mode={mode}")
-            raise ValueError("Blocked by Streamline Guard: content exceeded scan budget.")
+            _log(f"REJECT-413 mode={mode} len={len(text)} reject_oversized={self.valves.reject_oversized}")
+            if self.valves.reject_oversized:
+                raise ValueError("Blocked by Streamline Guard: content exceeded scan budget.")
+            return
 
         if resp.status_code != 200 or len(resp.content) > _MAX_GUARD_RESP_BYTES:
             _log(f"non-200/oversized (fail-open) mode={mode} status={resp.status_code}")
@@ -239,6 +294,10 @@ class Filter:
                         },
                     }
                 )
+            return
+
+        if depth == 0:
+            self._mark_cached_safe(cache_key)
 
     async def inlet(
         self,
