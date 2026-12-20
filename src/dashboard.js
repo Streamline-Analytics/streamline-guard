@@ -2,14 +2,30 @@
   "use strict";
   const FETCH_LIMIT = 500;
   const VALID_KEY_RE = /^[\x21-\x7E]+$/;
+  const ALLOWED_PAGE_SIZES = [10, 20, 50, 100];
 
   let currentFilter = "all";
   let autoRefresh = true;
   let timer = null;
   let lastEvents = [];
   let reqSeq = 0;
+  let currentPage = 1;
+  let pageSize = loadPageSize();
 
   const $ = (id) => document.getElementById(id);
+
+  function loadPageSize() {
+    try {
+      const saved = parseInt(localStorage.getItem("sg_page_size") || "20", 10);
+      return ALLOWED_PAGE_SIZES.includes(saved) ? saved : 20;
+    } catch (_) {
+      return 20;
+    }
+  }
+
+  function savePageSize(size) {
+    try { localStorage.setItem("sg_page_size", String(size)); } catch (_) {}
+  }
 
   function getApiKey() {
     try {
@@ -63,6 +79,57 @@
     return "safe";
   }
 
+  function buildPageNumbers(page, totalPages) {
+    if (totalPages <= 7) {
+      return Array.from({ length: totalPages }, (_, i) => i + 1);
+    }
+    const pages = [1];
+    const start = Math.max(2, page - 1);
+    const end = Math.min(totalPages - 1, page + 1);
+    if (start > 2) pages.push(null);
+    for (let p = start; p <= end; p++) pages.push(p);
+    if (end < totalPages - 1) pages.push(null);
+    pages.push(totalPages);
+    return pages;
+  }
+
+  function scrollToListTop() {
+    const tb = document.querySelector(".toolbar");
+    if (tb && tb.getBoundingClientRect().top < 0) {
+      tb.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }
+
+  function renderPager(totalItems, totalPages, startIdx, endIdx) {
+    const bar = $("pagerBar");
+    if (totalItems === 0) {
+      bar.classList.add("hidden");
+      return;
+    }
+    bar.classList.remove("hidden");
+    $("pagerInfo").textContent =
+      "Showing " + (startIdx + 1) + "–" + endIdx + " of " + totalItems +
+      " (page " + currentPage + " / " + totalPages + ")";
+
+    $("firstPageBtn").disabled = currentPage <= 1;
+    $("prevPageBtn").disabled = currentPage <= 1;
+    $("nextPageBtn").disabled = currentPage >= totalPages;
+    $("lastPageBtn").disabled = currentPage >= totalPages;
+
+    const pagesWrap = $("pagerPages");
+    pagesWrap.replaceChildren();
+    for (const p of buildPageNumbers(currentPage, totalPages)) {
+      if (p === null) {
+        pagesWrap.appendChild(el("span", "pager-ellipsis", "…"));
+        continue;
+      }
+      const btn = el("button", p === currentPage ? "active" : "", String(p));
+      btn.type = "button";
+      btn.dataset.page = String(p);
+      pagesWrap.appendChild(btn);
+    }
+  }
+
   function renderEvents() {
     const list = $("eventsList");
     const q = $("searchInput").value.trim().toLowerCase();
@@ -80,13 +147,23 @@
 
     list.replaceChildren();
     if (filtered.length === 0) {
+      currentPage = 1;
+      renderPager(0, 1, 0, 0);
       list.appendChild(
         el("div", "empty", q ? "No events match your filter." : "No guard decisions recorded yet for this view.")
       );
       return;
     }
 
-    for (const ev of filtered) {
+    const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+    if (currentPage > totalPages) currentPage = totalPages;
+    if (currentPage < 1) currentPage = 1;
+
+    const startIdx = (currentPage - 1) * pageSize;
+    const endIdx = Math.min(filtered.length, startIdx + pageSize);
+    const pageSlice = filtered.slice(startIdx, endIdx);
+
+    for (const ev of pageSlice) {
       const verdict = canonicalVerdict(ev.verdict);
       const card = el("article", "ev v-" + verdict);
 
@@ -116,6 +193,8 @@
       }
       list.appendChild(card);
     }
+
+    renderPager(filtered.length, totalPages, startIdx, endIdx);
   }
 
   function stopTimer() {
@@ -145,6 +224,8 @@
       if (res.status === 401) {
         clearApiKey();
         lastEvents = [];
+        currentPage = 1;
+        $("pagerBar").classList.add("hidden");
         stopTimer();
         $("eventsList").replaceChildren(el("div", "empty", "Enter API key to view guard decisions."));
         $("authBox").classList.add("show");
@@ -221,13 +302,52 @@
     const btn = e.target.closest("button[data-filter]");
     if (!btn) return;
     currentFilter = btn.dataset.filter;
+    currentPage = 1;
     for (const b of $("filterPills").querySelectorAll("button")) {
       b.classList.toggle("active", b === btn);
     }
     refresh();
   });
 
-  $("searchInput").addEventListener("input", renderEvents);
+  $("searchInput").addEventListener("input", () => {
+    currentPage = 1;
+    renderEvents();
+  });
+
+  $("pageSizeSelect").value = String(pageSize);
+  $("pageSizeSelect").addEventListener("change", (e) => {
+    const n = parseInt(e.target.value, 10);
+    if (!ALLOWED_PAGE_SIZES.includes(n)) return;
+    pageSize = n;
+    currentPage = 1;
+    savePageSize(n);
+    renderEvents();
+  });
+
+  function goToPage(p) {
+    currentPage = p;
+    renderEvents();
+    scrollToListTop();
+  }
+
+  $("firstPageBtn").addEventListener("click", () => goToPage(1));
+  $("prevPageBtn").addEventListener("click", () => goToPage(Math.max(1, currentPage - 1)));
+  $("nextPageBtn").addEventListener("click", () => goToPage(currentPage + 1));
+  $("lastPageBtn").addEventListener("click", () => {
+    const q = $("searchInput").value.trim().toLowerCase();
+    const count = lastEvents.filter((ev) => {
+      if (!q) return true;
+      return [ev.verdict || "", ev.mode || "", ev.source_url || "", ev.category || "", ev.snippet || ""].join(" ").toLowerCase().includes(q);
+    }).length;
+    goToPage(Math.max(1, Math.ceil(count / pageSize)));
+  });
+  $("pagerPages").addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-page]");
+    if (!btn) return;
+    const p = parseInt(btn.dataset.page, 10);
+    if (Number.isFinite(p) && p >= 1) goToPage(p);
+  });
+
   $("refreshBtn").addEventListener("click", refresh);
   $("autoBtn").addEventListener("click", () => {
     autoRefresh = !autoRefresh;
@@ -246,6 +366,8 @@
     ++reqSeq;
     clearApiKey();
     lastEvents = [];
+    currentPage = 1;
+    $("pagerBar").classList.add("hidden");
     stopTimer();
     $("eventsList").replaceChildren(el("div", "empty", "Session locked. Refresh or enter API key to unlock."));
     $("authBox").classList.add("show");

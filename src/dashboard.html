@@ -39,13 +39,15 @@
   h1 { margin: 0; font-size: 20px; letter-spacing: -0.01em; }
   .sub { font-size: 12px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-  button, input[type="search"], input[type="password"] {
+  button, select, input[type="search"], input[type="password"] {
     background: var(--panel); color: var(--text); border: 1px solid var(--border);
     border-radius: 8px; padding: 7px 12px; font-size: 13px;
   }
   button { cursor: pointer; transition: border-color .15s, background .15s; }
-  button:hover { border-color: var(--cyan); background: var(--panel-2); }
+  button:hover:not(:disabled) { border-color: var(--cyan); background: var(--panel-2); }
   button.active { border-color: var(--cyan); background: rgba(34,211,238,0.14); color: #fff; }
+  button:disabled { opacity: 0.4; cursor: not-allowed; }
+  select { cursor: pointer; padding: 6px 10px; }
   .hidden { display: none !important; }
   .kpis {
     display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
@@ -126,6 +128,22 @@
     text-align: center; padding: 36px 16px; color: var(--muted);
     background: var(--panel); border: 1px dashed var(--border); border-radius: 12px;
   }
+  .pager {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; margin-top: 16px; padding: 10px 14px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+  }
+  .pager-info {
+    font-size: 12px; color: var(--muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .pager-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .pager-pages { display: flex; align-items: center; gap: 4px; }
+  .pager-pages button { min-width: 32px; padding: 6px 8px; text-align: center; }
+  .pager-ellipsis { color: var(--muted); padding: 0 4px; font-size: 13px; }
+  .pager-size {
+    display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted);
+  }
   footer {
     margin-top: 22px; font-size: 12px; color: var(--muted);
     display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px;
@@ -198,6 +216,26 @@
   <main id="eventsList" class="events">
     <div class="empty">Loading recent guard decisions…</div>
   </main>
+
+  <nav id="pagerBar" class="pager hidden" aria-label="Pagination">
+    <div id="pagerInfo" class="pager-info">Showing 0 of 0</div>
+    <div class="pager-controls">
+      <button id="firstPageBtn" type="button" title="First page">«</button>
+      <button id="prevPageBtn" type="button">Prev</button>
+      <div id="pagerPages" class="pager-pages"></div>
+      <button id="nextPageBtn" type="button">Next</button>
+      <button id="lastPageBtn" type="button" title="Last page">»</button>
+    </div>
+    <label class="pager-size">
+      <span>Per page</span>
+      <select id="pageSizeSelect">
+        <option value="10">10</option>
+        <option value="20" selected>20</option>
+        <option value="50">50</option>
+        <option value="100">100</option>
+      </select>
+    </label>
+  </nav>
 
   <footer>
     <span id="persistInfo">Audit log: —</span>
