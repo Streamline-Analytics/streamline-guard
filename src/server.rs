@@ -1,4 +1,4 @@
-use crate::audit::{is_bidi_or_invisible, AuditLog, MAX_RING_EVENTS};
+use crate::audit::{is_bidi_or_invisible, AuditLog, AuditSummary, MAX_RING_EVENTS};
 use crate::config::validate_temperature;
 use crate::cuda_ffi::CudaContext;
 use crate::engine::{DecisionEngine, DecisionResult, MAX_BATCH_PROMPTS};
@@ -40,16 +40,18 @@ struct Metrics {
     scan_flag: AtomicU64,
     scan_block: AtomicU64,
     total_latency_us: AtomicU64,
+    seeded_total: u64,
 }
 
 impl Metrics {
-    fn new() -> Self {
+    fn from_audit(summary: AuditSummary) -> Self {
         Self {
-            requests_total: AtomicU64::new(0),
-            scan_safe: AtomicU64::new(0),
-            scan_flag: AtomicU64::new(0),
-            scan_block: AtomicU64::new(0),
-            total_latency_us: AtomicU64::new(0),
+            requests_total: AtomicU64::new(summary.total),
+            scan_safe: AtomicU64::new(summary.safe),
+            scan_flag: AtomicU64::new(summary.flag),
+            scan_block: AtomicU64::new(summary.block),
+            total_latency_us: AtomicU64::new(summary.total_latency_us),
+            seeded_total: summary.total,
         }
     }
 }
@@ -117,6 +119,8 @@ impl AppState {
         let vram_weights_bytes = engine.vram_weights_bytes();
         let vram_scratch_bytes = engine.vram_scratch_bytes();
         let max_seq_len = engine.max_seq_len();
+        let audit = Arc::new(AuditLog::new(audit_log_path));
+        let metrics = Metrics::from_audit(audit.loaded_summary());
         Self {
             engine: Mutex::new(engine),
             prompt_builder,
@@ -127,8 +131,8 @@ impl AppState {
             vram_weights_bytes,
             vram_scratch_bytes,
             max_seq_len,
-            metrics: Metrics::new(),
-            audit: Arc::new(AuditLog::new(audit_log_path)),
+            metrics,
+            audit,
         }
     }
 
@@ -410,6 +414,7 @@ async fn guard_events_handler(
                 "model": state.model_name,
                 "max_seq_len": state.max_seq_len,
                 "requests_total": reqs,
+                "session_scans": reqs.saturating_sub(state.metrics.seeded_total),
                 "scan_safe": state.metrics.scan_safe.load(Ordering::Relaxed),
                 "scan_flag": state.metrics.scan_flag.load(Ordering::Relaxed),
                 "scan_block": state.metrics.scan_block.load(Ordering::Relaxed),

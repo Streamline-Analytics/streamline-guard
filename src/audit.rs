@@ -41,6 +41,15 @@ pub struct RingCounts {
     pub block: usize,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AuditSummary {
+    pub total: u64,
+    pub safe: u64,
+    pub flag: u64,
+    pub block: u64,
+    pub total_latency_us: u64,
+}
+
 struct AuditInner {
     next_id: u64,
     ring: VecDeque<AuditEvent>,
@@ -48,6 +57,7 @@ struct AuditInner {
 
 pub struct AuditLog {
     file_path: Option<PathBuf>,
+    loaded_summary: AuditSummary,
     // Lock order invariant: record_scan always acquires file_lock BEFORE inner,
     // then drops inner BEFORE performing stderr logging or disk I/O.
     // Read-only methods (list_recent, ring_counts) only acquire inner.
@@ -59,6 +69,7 @@ impl AuditLog {
     pub fn new(file_path: Option<PathBuf>) -> Self {
         let mut ring = VecDeque::with_capacity(MAX_RING_EVENTS);
         let mut next_id = 1u64;
+        let mut loaded_summary = AuditSummary::default();
 
         if let Some(ref path) = file_path {
             if let Some(parent) = path.parent() {
@@ -75,6 +86,17 @@ impl AuditLog {
                 Ok(loaded) => {
                     for ev in loaded {
                         next_id = next_id.max(ev.id.saturating_add(1));
+                        loaded_summary.total = loaded_summary.total.saturating_add(1);
+                        match ev.verdict.as_str() {
+                            "block" => loaded_summary.block = loaded_summary.block.saturating_add(1),
+                            "flag" => loaded_summary.flag = loaded_summary.flag.saturating_add(1),
+                            _ => loaded_summary.safe = loaded_summary.safe.saturating_add(1),
+                        }
+                        if ev.latency_ms.is_finite() && ev.latency_ms > 0.0 {
+                            let us = (ev.latency_ms * 1000.0).round() as u64;
+                            loaded_summary.total_latency_us =
+                                loaded_summary.total_latency_us.saturating_add(us);
+                        }
                         if ring.len() == MAX_RING_EVENTS {
                             ring.pop_front();
                         }
@@ -96,9 +118,14 @@ impl AuditLog {
 
         Self {
             file_path,
+            loaded_summary,
             file_lock: Mutex::new(()),
             inner: Mutex::new(AuditInner { next_id, ring }),
         }
+    }
+
+    pub fn loaded_summary(&self) -> AuditSummary {
+        self.loaded_summary
     }
 
     pub fn is_persistent(&self) -> bool {
