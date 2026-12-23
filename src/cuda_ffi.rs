@@ -40,6 +40,7 @@ mod raw {
             m_pad: i32,
             in_dim: i32,
             skip_absmax: i32,
+            input_scale: f32,
         ) -> i32;
 
         pub fn sg_quant_bf16_to_nvfp4(
@@ -54,6 +55,7 @@ mod raw {
             m_pad: i32,
             in_dim: i32,
             skip_absmax: i32,
+            input_scale: f32,
         ) -> i32;
 
         pub fn sg_gemm_fp8_lt(
@@ -186,7 +188,10 @@ fn check_cuda(code: i32, op: &str) -> Result<()> {
     if code == 0 {
         Ok(())
     } else if code == 10099 {
-        bail!("cuBLASLt found no supported heuristic algorithm during {}", op)
+        bail!(
+            "cuBLASLt found no supported heuristic algorithm during {}",
+            op
+        )
     } else if code >= 10000 {
         bail!("cuBLASLt error {} during {}", code - 10000, op)
     } else {
@@ -279,7 +284,11 @@ impl DeviceBuf {
             return Ok(());
         }
         let rc = unsafe {
-            raw::sg_cuda_memcpy_h2d(self.ptr.as_ptr(), data.as_ptr() as *const c_void, data.len())
+            raw::sg_cuda_memcpy_h2d(
+                self.ptr.as_ptr(),
+                data.as_ptr() as *const c_void,
+                data.len(),
+            )
         };
         check_cuda(rc, "cudaMemcpy H2D")
     }
@@ -307,7 +316,8 @@ impl DeviceBuf {
             return Ok(());
         }
         let src = unsafe { (self.ptr.as_ptr() as *const u8).add(byte_offset) as *const c_void };
-        let rc = unsafe { raw::sg_cuda_memcpy_d2h(dst.as_mut_ptr() as *mut c_void, src, dst.len()) };
+        let rc =
+            unsafe { raw::sg_cuda_memcpy_d2h(dst.as_mut_ptr() as *mut c_void, src, dst.len()) };
         check_cuda(rc, "cudaMemcpy D2H")
     }
 
@@ -494,6 +504,7 @@ impl CudaContext {
         m_pad: usize,
         in_dim: usize,
         skip_absmax: bool,
+        input_scale: f32,
     ) -> Result<()> {
         if let Some(ds) = d_seq_len {
             check_buf_bytes(ds, 4, "qfp8.d_seq_len")?;
@@ -514,6 +525,7 @@ impl CudaContext {
                 to_i32(m_pad, "m_pad")?,
                 to_i32(in_dim, "in_dim")?,
                 i32::from(skip_absmax),
+                input_scale,
             )
         };
         check_cuda(rc, "sg_quant_bf16_to_fp8")
@@ -532,6 +544,7 @@ impl CudaContext {
         _: usize,
         _: usize,
         _: bool,
+        _: f32,
     ) -> Result<()> {
         bail!("cpu_stub")
     }
@@ -550,8 +563,14 @@ impl CudaContext {
         m_pad: usize,
         in_dim: usize,
         skip_absmax: bool,
+        input_scale: f32,
     ) -> Result<()> {
-        if seq_len == 0 || m_pad < seq_len || m_pad % 128 != 0 || in_dim < 64 || in_dim % 64 != 0 {
+        if seq_len == 0
+            || m_pad < seq_len
+            || !m_pad.is_multiple_of(128)
+            || in_dim < 64
+            || !in_dim.is_multiple_of(64)
+        {
             bail!(
                 "Invalid NVFP4 quant dims: seq_len={}, m_pad={} (%128), in_dim={} (%64, >=64)",
                 seq_len,
@@ -566,7 +585,11 @@ impl CudaContext {
         check_buf_bytes(x_bf16, checked_mul3(m_pad, in_dim, 2)?, "qfp4.x")?;
         check_buf_bytes(d_absmax_bits, 4, "qfp4.absmax")?;
         check_buf_bytes(out_fp4, checked_mul2(m_pad, in_dim / 2)?, "qfp4.out")?;
-        check_buf_bytes(out_scales_sw, checked_mul2(m_pad, k_blocks_pad)?, "qfp4.scales")?;
+        check_buf_bytes(
+            out_scales_sw,
+            checked_mul2(m_pad, k_blocks_pad)?,
+            "qfp4.scales",
+        )?;
         check_buf_bytes(out_act_scale_2, 4, "qfp4.scale2")?;
         let rc = unsafe {
             raw::sg_quant_bf16_to_nvfp4(
@@ -581,6 +604,7 @@ impl CudaContext {
                 to_i32(m_pad, "m_pad")?,
                 to_i32(in_dim, "in_dim")?,
                 i32::from(skip_absmax),
+                input_scale,
             )
         };
         check_cuda(rc, "sg_quant_bf16_to_nvfp4")
@@ -600,6 +624,7 @@ impl CudaContext {
         _: usize,
         _: usize,
         _: bool,
+        _: f32,
     ) -> Result<()> {
         bail!("cpu_stub")
     }
@@ -618,7 +643,13 @@ impl CudaContext {
         k: usize,
         workspace: &DeviceBuf,
     ) -> Result<()> {
-        if m_pad == 0 || n == 0 || k == 0 || m_pad % 16 != 0 || n % 8 != 0 || k % 16 != 0 {
+        if m_pad == 0
+            || n == 0
+            || k == 0
+            || !m_pad.is_multiple_of(16)
+            || !n.is_multiple_of(8)
+            || !k.is_multiple_of(16)
+        {
             bail!(
                 "Invalid FP8 GEMM alignment: m_pad={} (%16), n={} (%8), k={} (%16)",
                 m_pad,
@@ -683,7 +714,13 @@ impl CudaContext {
         k: usize,
         workspace: &DeviceBuf,
     ) -> Result<()> {
-        if m_pad == 0 || n == 0 || k < 64 || m_pad % 128 != 0 || n % 128 != 0 || k % 64 != 0 {
+        if m_pad == 0
+            || n == 0
+            || k < 64
+            || !m_pad.is_multiple_of(128)
+            || !n.is_multiple_of(128)
+            || !k.is_multiple_of(64)
+        {
             bail!(
                 "Invalid NVFP4 GEMM alignment: m_pad={} (%128), n={} (%128), k={} (%64, >=64)",
                 m_pad,
@@ -828,7 +865,7 @@ impl CudaContext {
         l4_beta: f32,
         orig_max_pos: f32,
     ) -> Result<()> {
-        if head_dim == 0 || head_dim % 2 != 0 {
+        if head_dim == 0 || !head_dim.is_multiple_of(2) {
             bail!("Invalid RoPE head_dim {}", head_dim);
         }
         if qkv.as_ptr() == q_out.as_ptr()
@@ -852,10 +889,26 @@ impl CudaContext {
             .checked_add(checked_mul2(kv_dim, 2)?)
             .ok_or_else(|| anyhow::anyhow!("qkv_dim overflow"))?;
         check_buf_bytes(qkv, checked_mul3(grid_rows, qkv_dim, 2)?, "split_rope.qkv")?;
-        check_buf_bytes(q_out, checked_mul3(grid_rows, q_dim, 2)?, "split_rope.q_out")?;
-        check_buf_bytes(k_out, checked_mul3(grid_rows, kv_dim, 2)?, "split_rope.k_out")?;
-        check_buf_bytes(v_out, checked_mul3(grid_rows, kv_dim, 2)?, "split_rope.v_out")?;
-        check_buf_bytes(inv_freq, checked_mul2(head_dim / 2, 4)?, "split_rope.inv_freq")?;
+        check_buf_bytes(
+            q_out,
+            checked_mul3(grid_rows, q_dim, 2)?,
+            "split_rope.q_out",
+        )?;
+        check_buf_bytes(
+            k_out,
+            checked_mul3(grid_rows, kv_dim, 2)?,
+            "split_rope.k_out",
+        )?;
+        check_buf_bytes(
+            v_out,
+            checked_mul3(grid_rows, kv_dim, 2)?,
+            "split_rope.v_out",
+        )?;
+        check_buf_bytes(
+            inv_freq,
+            checked_mul2(head_dim / 2, 4)?,
+            "split_rope.inv_freq",
+        )?;
         let rc = unsafe {
             raw::sg_split_qkv_yarn_rope_l4(
                 self.ctx,
@@ -917,7 +970,7 @@ impl CudaContext {
         l4_beta: f32,
         orig_max_pos: f32,
     ) -> Result<()> {
-        if head_dim == 0 || head_dim % 2 != 0 {
+        if head_dim == 0 || !head_dim.is_multiple_of(2) {
             bail!("Invalid RoPE head_dim {}", head_dim);
         }
         if let Some(dp) = d_pos_ids {

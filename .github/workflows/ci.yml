@@ -11,15 +11,42 @@ permissions:
 jobs:
   unit-tests:
     runs-on: ubuntu-latest
+    env:
+      STREAMLINE_GUARD_TEST_MODEL_DIR: ${{ github.workspace }}/target/fixture
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Fetch pinned tokenizer fixtures
+        run: |
+          mkdir -p "$STREAMLINE_GUARD_TEST_MODEL_DIR"
+          cd "$STREAMLINE_GUARD_TEST_MODEL_DIR"
+          curl --fail --location --retry 3 --proto '=https' \
+            'https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4/resolve/c6b695cf42f0130b159163e580d1af765c9fd804/{decision,tokenizer}.json' -o '#1.json'
+          sha256sum --check <<'SUMS'
+          8bc641b0cb55b7417fe3837bb5ac9d66b017bd8b58241c5bbcd7e8b0165a9bdc  decision.json
+          623c34567aebb18582765289fbe23d901c62704d6518d71866e0e58db892b5b7  tokenizer.json
+          SUMS
 
-      - name: Run unit tests (cpu_stub)
-        run: cargo test --features cpu_stub --locked
+      - name: Check Rust and run fixture tests
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --features cpu_stub --locked --all-targets -- -D warnings
+          cargo test --features cpu_stub --locked -- --include-ignored
 
-      - name: Check upstream watch script syntax
-        run: python3 -m py_compile .github/scripts/check_upstream.py
+      - name: Check scripts and benchmark scoring
+        run: |
+          python3 -m compileall -q .github/scripts integrations bench
+          python3 -m unittest discover -s bench
+          node --check src/dashboard.js
+
+  cuda-build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        arch: [sm_100, sm_120, sm_121a]
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -f deploy/Dockerfile.check --build-arg CUDA_ARCH=${{ matrix.arch }} .

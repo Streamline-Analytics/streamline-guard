@@ -1,0 +1,16 @@
+# Compile and link the CUDA engine on Linux, including hosts without a GPU.
+FROM rust:1-slim-bookworm AS rust
+FROM nvidia/cuda:13.0.2-devel-ubuntu24.04 AS deps
+COPY --from=rust /usr/local/rustup /usr/local/rustup
+COPY --from=rust /usr/local/cargo /usr/local/cargo
+ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH="/usr/local/cargo/bin:${PATH}"
+WORKDIR /build
+COPY Cargo.lock Cargo.toml ./
+RUN mkdir src && touch src/main.rs && cargo fetch --locked
+FROM deps AS check
+COPY src ./src
+COPY cuda ./cuda
+COPY build.rs ./
+ARG CUDA_ARCH=sm_120
+RUN STREAMLINE_GUARD_CUDA_ARCH=$CUDA_ARCH cargo build --locked --offline --release && \
+    ./target/release/streamline-guard --version

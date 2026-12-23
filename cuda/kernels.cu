@@ -7,6 +7,8 @@
 #include <cublasLt.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <new>
 #include <unordered_map>
@@ -90,11 +92,12 @@ __global__ void quant_bf16_to_fp8_kernel(
     const int* __restrict__ d_seq_len,
     int fixed_seq_len,
     int m_pad,
-    int in_dim
+    int in_dim,
+    float input_scale
 ) {
     int seq_len = d_seq_len ? *d_seq_len : fixed_seq_len;
-    float absmax = __uint_as_float(*absmax_bits);
-    float scale = isfinite(absmax) ? fmaxf(absmax / 448.0f, 1e-12f) : NAN;
+    float absmax = input_scale > 0 ? 0.0f : __uint_as_float(*absmax_bits);
+    float scale = input_scale > 0 ? input_scale : isfinite(absmax) ? fmaxf(absmax / 448.0f, 1e-12f) : NAN;
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         *out_act_scale = scale;
     }
@@ -125,11 +128,12 @@ __global__ void quant_bf16_to_nvfp4_swizzled_kernel(
     const int* __restrict__ d_seq_len,
     int fixed_seq_len,
     int m_pad,
-    int in_dim
+    int in_dim,
+    float input_scale
 ) {
     int seq_len = d_seq_len ? *d_seq_len : fixed_seq_len;
-    float absmax = __uint_as_float(*absmax_bits);
-    float s2 = isfinite(absmax) ? fmaxf(absmax / (6.0f * 448.0f), 1e-12f) : NAN;
+    float absmax = input_scale > 0 ? 0.0f : __uint_as_float(*absmax_bits);
+    float s2 = input_scale > 0 ? input_scale : isfinite(absmax) ? fmaxf(absmax / (6.0f * 448.0f), 1e-12f) : NAN;
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         *out_act_scale_2 = s2;
     }
@@ -428,16 +432,22 @@ __global__ void yarn_rope_l4_kernel(
 #define WMMA_ATTN_BR 64
 #define WMMA_ATTN_BC 32
 
-struct alignas(16) WmmaAttnSmem {
-    alignas(16) __nv_bfloat16 q[WMMA_ATTN_BR][136];   // 17,408 B (stride 272B, 16B aligned)
-    alignas(16) __nv_bfloat16 kv[WMMA_ATTN_BC][136];  //  8,704 B (stride 272B, 16B aligned)
-    alignas(16) float s[WMMA_ATTN_BR][36];            //  9,216 B (stride 144B, 16B aligned)
-    alignas(16) __nv_bfloat16 p[WMMA_ATTN_BR][40];    //  5,120 B (stride  80B, 16B aligned)
-    alignas(16) float o[WMMA_ATTN_BR][132];           // 33,792 B (stride 528B, 16B aligned)
-    alignas(16) float m_row[WMMA_ATTN_BR];            //    256 B
-    alignas(16) float l_row[WMMA_ATTN_BR];            //    256 B
-    alignas(16) float rescale_row[WMMA_ATTN_BR];      //    256 B
+struct alignas(32) WmmaAttnSmem {
+    alignas(32) __nv_bfloat16 q[WMMA_ATTN_BR][136];   // 17,408 B (stride 272B, 16B aligned)
+    alignas(32) __nv_bfloat16 kv[WMMA_ATTN_BC][136];  //  8,704 B (stride 272B, 16B aligned)
+    alignas(32) float s[WMMA_ATTN_BR][36];            //  9,216 B (stride 144B, 16B aligned)
+    alignas(32) __nv_bfloat16 p[WMMA_ATTN_BR][40];    //  5,120 B (stride  80B, 16B aligned)
+    alignas(32) float o[WMMA_ATTN_BR][132];           // 33,792 B (stride 528B, 16B aligned)
+    alignas(32) float m_row[WMMA_ATTN_BR];            //    256 B
+    alignas(32) float l_row[WMMA_ATTN_BR];            //    256 B
+    alignas(32) float rescale_row[WMMA_ATTN_BR];      //    256 B
 };
+
+// WMMA starts at row multiples of 16 and column multiples of 16 elements.
+static_assert(alignof(WmmaAttnSmem) >= 32);
+static_assert(offsetof(WmmaAttnSmem, q) % 32 == 0 && offsetof(WmmaAttnSmem, kv) % 32 == 0);
+static_assert(offsetof(WmmaAttnSmem, s) % 32 == 0 && offsetof(WmmaAttnSmem, p) % 32 == 0);
+static_assert(offsetof(WmmaAttnSmem, o) % 32 == 0);
 
 __global__ void wmma_bidirectional_flash_attn_d128_kernel(
     const __nv_bfloat16* __restrict__ q,        // [total_tokens, num_q_heads * 128]
@@ -452,7 +462,7 @@ __global__ void wmma_bidirectional_flash_attn_d128_kernel(
     int num_kv_heads,
     float sm_scale
 ) {
-    extern __shared__ __align__(16) uint8_t raw_smem[];
+    extern __shared__ __align__(32) uint8_t raw_smem[];
     WmmaAttnSmem* smem = reinterpret_cast<WmmaAttnSmem*>(raw_smem);
 
     int seq_start = 0;
@@ -567,9 +577,12 @@ __global__ void wmma_bidirectional_flash_attn_d128_kernel(
             int r = tid;
             float m_old = smem->m_row[r];
             float tile_max = m_old;
+            // Fixed bounds let ptxas keep all scores in registers. Mask the last
+            // partial tile before computing the maximum, including negative logits.
             float scaled[WMMA_ATTN_BC];
-            for (int c = 0; c < tile_len; ++c) {
-                float val = smem->s[r][c] * sm_scale;
+            #pragma unroll
+            for (int c = 0; c < WMMA_ATTN_BC; ++c) {
+                float val = c < tile_len ? smem->s[r][c] * sm_scale : -INFINITY;
                 scaled[c] = val;
                 if (isnan(val) || val > tile_max) {
                     tile_max = val;
@@ -582,6 +595,7 @@ __global__ void wmma_bidirectional_flash_attn_d128_kernel(
 
             float row_sum = 0.0f;
             __nv_bfloat16 zero_bf = __float2bfloat16(0.0f);
+            #pragma unroll
             for (int c = 0; c < WMMA_ATTN_BC; ++c) {
                 if (c < tile_len) {
                     float w_val = (tile_max == -INFINITY) ? 0.0f : expf(scaled[c] - tile_max);
@@ -890,7 +904,8 @@ static int get_or_cache_algo(
     auto is_graph_bucket = [](int m) -> bool {
         return m == 128 || m == 256 || m == 384 || m == 512
             || m == 640 || m == 768 || m == 896 || m == 1024
-            || m == 1280 || m == 1536 || m == 1792 || m == 2048;
+            || m == 1280 || m == 1536 || m == 1792 || m == 2048
+            || m == 2176 || m == 2304;
     };
     try {
         if (ctx->algo_cache.size() >= 1024) {
@@ -927,6 +942,18 @@ int sg_cuda_init(void** out_ctx) {
         (int)sizeof(WmmaAttnSmem)
     );
     if (err != cudaSuccess) return (int)err;
+
+    if (getenv("STREAMLINE_GUARD_PROFILE")) {
+        cudaFuncAttributes attr{};
+        int resident = 0;
+        err = cudaFuncGetAttributes(&attr, wmma_bidirectional_flash_attn_d128_kernel);
+        if (err != cudaSuccess) return (int)err;
+        err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &resident, wmma_bidirectional_flash_attn_d128_kernel, 128, sizeof(WmmaAttnSmem));
+        if (err != cudaSuccess) return (int)err;
+        fprintf(stderr, "WMMA shared_bytes=%zu registers_per_thread=%d local_bytes_per_thread=%zu max_blocks_per_sm=%d\n",
+            sizeof(WmmaAttnSmem), attr.numRegs, attr.localSizeBytes, resident);
+    }
 
     SgCudaCtx* ctx = new (std::nothrow) SgCudaCtx();
     if (!ctx) return (int)cudaErrorMemoryAllocation;
@@ -1081,7 +1108,8 @@ int sg_quant_bf16_to_fp8(
     int seq_len,
     int m_pad,
     int in_dim,
-    int skip_absmax
+    int skip_absmax,
+    float input_scale
 ) {
     if (!raw_ctx || seq_len <= 0 || m_pad < seq_len || in_dim <= 0 || (m_pad & 15) != 0) {
         return (int)cudaErrorInvalidValue;
@@ -1090,7 +1118,7 @@ int sg_quant_bf16_to_fp8(
     int64_t grid_numel = (int64_t)m_pad * in_dim;
     int threads = 256;
 
-    if (!skip_absmax) {
+    if (!skip_absmax && input_scale == 0.0f) {
         cudaError_t err = cudaMemsetAsync(d_absmax_bits, 0, sizeof(uint32_t), ctx->stream);
         if (err != cudaSuccess) return (int)err;
         int blocks1 = calc_grid_blocks(grid_numel, threads);
@@ -1111,7 +1139,8 @@ int sg_quant_bf16_to_fp8(
         (const int*)d_seq_len,
         seq_len,
         m_pad,
-        in_dim
+        in_dim,
+        input_scale
     );
     return (int)cudaGetLastError();
 }
@@ -1127,7 +1156,8 @@ int sg_quant_bf16_to_nvfp4(
     int seq_len,
     int m_pad,
     int in_dim,
-    int skip_absmax
+    int skip_absmax,
+    float input_scale
 ) {
     if (!raw_ctx || seq_len <= 0 || m_pad < seq_len || in_dim < 64 || (in_dim & 63) != 0 || (m_pad & 127) != 0) {
         return (int)cudaErrorInvalidValue;
@@ -1135,7 +1165,7 @@ int sg_quant_bf16_to_nvfp4(
     SgCudaCtx* ctx = (SgCudaCtx*)raw_ctx;
     int threads = 256;
 
-    if (!skip_absmax) {
+    if (!skip_absmax && input_scale == 0.0f) {
         cudaError_t err = cudaMemsetAsync(d_absmax_bits, 0, sizeof(uint32_t), ctx->stream);
         if (err != cudaSuccess) return (int)err;
         int64_t grid_numel = (int64_t)m_pad * in_dim;
@@ -1160,7 +1190,8 @@ int sg_quant_bf16_to_nvfp4(
         (const int*)d_seq_len,
         seq_len,
         m_pad,
-        in_dim
+        in_dim,
+        input_scale
     );
     return (int)cudaGetLastError();
 }

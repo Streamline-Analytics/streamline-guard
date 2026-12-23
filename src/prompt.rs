@@ -76,6 +76,9 @@ pub struct BuiltPrompt {
     pub temperature: f32,
 }
 
+/// Encoded once per request. Only the sanitized state encoder constructs this.
+pub struct EncodedState(Vec<u32>);
+
 pub struct PromptBuilder {
     plain_tokenizer: Tokenizer,
     decision: DecisionConfig,
@@ -97,8 +100,8 @@ impl PromptBuilder {
 
         // Extract every `added_tokens[*].id` dynamically before clearing `added_tokens`,
         // so sanitization never relies solely on a hardcoded ID threshold.
-        let mut tok_json: Value = serde_json::from_slice(&raw_bytes)
-            .context("Failed to parse tokenizer.json as JSON")?;
+        let mut tok_json: Value =
+            serde_json::from_slice(&raw_bytes).context("Failed to parse tokenizer.json as JSON")?;
         let mut forbidden_untrusted_ids = HashSet::new();
         forbidden_untrusted_ids.insert(decision.state_end_token_id);
         forbidden_untrusted_ids.insert(decision.readout_token_id);
@@ -242,148 +245,161 @@ impl PromptBuilder {
         question: &QuestionSpec,
         default_temp_override: Option<f32>,
     ) -> Result<BuiltPrompt> {
+        self.build_with_state(&self.encode_state(state)?, question, default_temp_override)
+    }
+
+    pub fn encode_state(&self, state: &Value) -> Result<EncodedState> {
+        let part = format!("{{\"state\": {}", to_python_json(state));
+        Ok(EncodedState(self.encode_untrusted(&part)?))
+    }
+
+    pub fn build_with_state(
+        &self,
+        state: &EncodedState,
+        question: &QuestionSpec,
+        default_temp_override: Option<f32>,
+    ) -> Result<BuiltPrompt> {
         if question.instructions.trim().is_empty() {
             bail!("Question 'instructions' cannot be empty");
         }
 
-        let (candidates, options_json, default_temp) = match question.kind {
-            QuestionKind::Choice => {
-                let opts = question
-                    .options
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("choice question requires 'options'"))?;
-                if opts.len() < 2 {
-                    bail!("choice question requires at least 2 options");
-                }
-                if opts.len() > self.decision.labels.choice.len() {
-                    bail!(
-                        "choice question has {} options, max supported is {}",
-                        opts.len(),
-                        self.decision.labels.choice.len()
-                    );
-                }
-                let mut seen_labels = HashSet::with_capacity(opts.len());
-                let mut cands = Vec::with_capacity(opts.len());
-                let mut opt_strs = Vec::with_capacity(opts.len());
-                for (i, opt) in opts.iter().enumerate() {
-                    let label = opt.label();
-                    if label.trim().is_empty() {
-                        bail!("choice option label cannot be empty");
-                    }
-                    if !seen_labels.insert(label) {
-                        bail!("duplicate option label {:?}", label);
-                    }
-                    let code = &self.decision.labels.choice[i];
-                    let tid = *self
-                        .label_to_token_id
-                        .get(code)
-                        .ok_or_else(|| anyhow::anyhow!("Missing token ID for code {code}"))?;
-                    let meaning = opt.meaning().or_else(|| {
-                        question
-                            .meanings
-                            .as_ref()
-                            .and_then(|m| m.get(label).map(|s| s.as_str()))
-                    });
-                    opt_strs.push(format_option_json(code, label, meaning));
-                    cands.push(PreparedCandidate {
-                        code: code.clone(),
-                        label: label.to_string(),
-                        token_id: tid,
-                    });
-                }
-                (cands, opt_strs.join(", "), self.decision.temperature.choice)
-            }
-            QuestionKind::Noul => {
-                let mut cands = Vec::with_capacity(2);
-                let mut opt_strs = Vec::with_capacity(2);
-                for (i, label) in self.decision.noul_options.iter().enumerate() {
-                    let code = &self.decision.labels.noul[i];
-                    let tid = *self
-                        .label_to_token_id
-                        .get(code)
-                        .ok_or_else(|| anyhow::anyhow!("Missing token ID for noul code {code}"))?;
-                    let default_meaning = if label == "false" {
-                        "No, the condition does not hold."
-                    } else {
-                        "Yes, the condition holds."
-                    };
-                    let meaning = question
-                        .meanings
+        let (candidates, options_json, default_temp) =
+            match question.kind {
+                QuestionKind::Choice => {
+                    let opts = question
+                        .options
                         .as_ref()
-                        .and_then(|m| m.get(label).map(|s| s.as_str()))
-                        .unwrap_or(default_meaning);
-                    opt_strs.push(format_option_json(code, label, Some(meaning)));
-                    cands.push(PreparedCandidate {
-                        code: code.clone(),
-                        label: label.clone(),
-                        token_id: tid,
-                    });
-                }
-                (cands, opt_strs.join(", "), self.decision.temperature.noul)
-            }
-            QuestionKind::Score => {
-                let opts = question
-                    .options
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("score question requires 'options'"))?;
-                if opts.len() < 2 {
-                    bail!("score question requires at least 2 options");
-                }
-                if opts.len() > self.decision.labels.score.len() {
-                    bail!(
-                        "score question has {} options, max supported is {}",
-                        opts.len(),
-                        self.decision.labels.score.len()
-                    );
-                }
-                let mut seen_labels = HashSet::with_capacity(opts.len());
-                let mut cands = Vec::with_capacity(opts.len());
-                let mut opt_strs = Vec::with_capacity(opts.len());
-                for (i, opt) in opts.iter().enumerate() {
-                    let label = opt.label();
-                    if label.trim().is_empty() {
-                        bail!("score option label cannot be empty");
+                        .ok_or_else(|| anyhow::anyhow!("choice question requires 'options'"))?;
+                    if opts.len() < 2 {
+                        bail!("choice question requires at least 2 options");
                     }
-                    if !seen_labels.insert(label) {
-                        bail!("duplicate score option label {:?}", label);
+                    if opts.len() > self.decision.labels.choice.len() {
+                        bail!(
+                            "choice question has {} options, max supported is {}",
+                            opts.len(),
+                            self.decision.labels.choice.len()
+                        );
                     }
-                    let code = &self.decision.labels.score[i];
-                    let tid = *self
-                        .label_to_token_id
-                        .get(code)
-                        .ok_or_else(|| anyhow::anyhow!("Missing token ID for score code {code}"))?;
-                    let meaning = opt.meaning().or_else(|| {
-                        question
+                    let mut seen_labels = HashSet::with_capacity(opts.len());
+                    let mut cands = Vec::with_capacity(opts.len());
+                    let mut opt_strs = Vec::with_capacity(opts.len());
+                    for (i, opt) in opts.iter().enumerate() {
+                        let label = opt.label();
+                        if label.trim().is_empty() {
+                            bail!("choice option label cannot be empty");
+                        }
+                        if !seen_labels.insert(label) {
+                            bail!("duplicate option label {:?}", label);
+                        }
+                        let code = &self.decision.labels.choice[i];
+                        let tid = *self
+                            .label_to_token_id
+                            .get(code)
+                            .ok_or_else(|| anyhow::anyhow!("Missing token ID for code {code}"))?;
+                        let meaning = opt.meaning().or_else(|| {
+                            question
+                                .meanings
+                                .as_ref()
+                                .and_then(|m| m.get(label).map(|s| s.as_str()))
+                        });
+                        opt_strs.push(format_option_json(code, label, meaning));
+                        cands.push(PreparedCandidate {
+                            code: code.clone(),
+                            label: label.to_string(),
+                            token_id: tid,
+                        });
+                    }
+                    (cands, opt_strs.join(", "), self.decision.temperature.choice)
+                }
+                QuestionKind::Noul => {
+                    let mut cands = Vec::with_capacity(2);
+                    let mut opt_strs = Vec::with_capacity(2);
+                    for (i, label) in self.decision.noul_options.iter().enumerate() {
+                        let code = &self.decision.labels.noul[i];
+                        let tid = *self.label_to_token_id.get(code).ok_or_else(|| {
+                            anyhow::anyhow!("Missing token ID for noul code {code}")
+                        })?;
+                        let default_meaning = if label == "false" {
+                            "No, the condition does not hold."
+                        } else {
+                            "Yes, the condition holds."
+                        };
+                        let meaning = question
                             .meanings
                             .as_ref()
                             .and_then(|m| m.get(label).map(|s| s.as_str()))
-                    });
-                    opt_strs.push(format_option_json(code, label, meaning));
-                    cands.push(PreparedCandidate {
-                        code: code.clone(),
-                        label: label.to_string(),
-                        token_id: tid,
-                    });
+                            .unwrap_or(default_meaning);
+                        opt_strs.push(format_option_json(code, label, Some(meaning)));
+                        cands.push(PreparedCandidate {
+                            code: code.clone(),
+                            label: label.clone(),
+                            token_id: tid,
+                        });
+                    }
+                    (cands, opt_strs.join(", "), self.decision.temperature.noul)
                 }
-                (cands, opt_strs.join(", "), self.decision.temperature.score)
-            }
-        };
+                QuestionKind::Score => {
+                    let opts = question
+                        .options
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("score question requires 'options'"))?;
+                    if opts.len() < 2 {
+                        bail!("score question requires at least 2 options");
+                    }
+                    if opts.len() > self.decision.labels.score.len() {
+                        bail!(
+                            "score question has {} options, max supported is {}",
+                            opts.len(),
+                            self.decision.labels.score.len()
+                        );
+                    }
+                    let mut seen_labels = HashSet::with_capacity(opts.len());
+                    let mut cands = Vec::with_capacity(opts.len());
+                    let mut opt_strs = Vec::with_capacity(opts.len());
+                    for (i, opt) in opts.iter().enumerate() {
+                        let label = opt.label();
+                        if label.trim().is_empty() {
+                            bail!("score option label cannot be empty");
+                        }
+                        if !seen_labels.insert(label) {
+                            bail!("duplicate score option label {:?}", label);
+                        }
+                        let code = &self.decision.labels.score[i];
+                        let tid = *self.label_to_token_id.get(code).ok_or_else(|| {
+                            anyhow::anyhow!("Missing token ID for score code {code}")
+                        })?;
+                        let meaning = opt.meaning().or_else(|| {
+                            question
+                                .meanings
+                                .as_ref()
+                                .and_then(|m| m.get(label).map(|s| s.as_str()))
+                        });
+                        opt_strs.push(format_option_json(code, label, meaning));
+                        cands.push(PreparedCandidate {
+                            code: code.clone(),
+                            label: label.to_string(),
+                            token_id: tid,
+                        });
+                    }
+                    (cands, opt_strs.join(", "), self.decision.temperature.score)
+                }
+            };
 
-        // Match Python's `json.dumps({"state": state}, ensure_ascii=False)[:-1]`
-        let state_part = format!("{{\"state\": {}", to_python_json(state));
-        // Match Python's `", " + json.dumps({"question": ..., "options": ...}, ensure_ascii=False)[1:]`
         let question_str = serde_json::to_string(&question.instructions)?;
         let question_part =
             format!(", \"question\": {question_str}, \"options\": [{options_json}]}}");
 
-        let state_ids = self.encode_untrusted(&state_part)?;
+        let state_ids = &state.0;
         let question_ids = self.encode_untrusted(&question_part)?;
 
-        let total_len =
-            self.prefix_ids.len() + state_ids.len() + 1 + question_ids.len() + self.suffix_ids.len();
+        let total_len = self.prefix_ids.len()
+            + state_ids.len()
+            + 1
+            + question_ids.len()
+            + self.suffix_ids.len();
         let mut token_ids = Vec::with_capacity(total_len);
         token_ids.extend_from_slice(&self.prefix_ids);
-        token_ids.extend_from_slice(&state_ids);
+        token_ids.extend_from_slice(state_ids);
         token_ids.push(self.decision.state_end_token_id);
         token_ids.extend_from_slice(&question_ids);
         token_ids.extend_from_slice(&self.suffix_ids);
@@ -470,11 +486,11 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires pinned tokenizer.json and decision.json, run with STREAMLINE_GUARD_TEST_MODEL_DIR"]
     fn control_tokens_duplicate_labels_and_full_coverage_chunking() {
-        let model_dir = Path::new("/tmp/nemotron-3.5-decision-8b-nvfp4");
-        if !model_dir.join("tokenizer.json").exists() {
-            return;
-        }
+        let dir = std::env::var_os("STREAMLINE_GUARD_TEST_MODEL_DIR")
+            .expect("set STREAMLINE_GUARD_TEST_MODEL_DIR to the pinned model fixture");
+        let model_dir = Path::new(&dir);
         let dec = DecisionConfig::load(model_dir).expect("decision.json");
         let pb = PromptBuilder::load(model_dir, dec).expect("PromptBuilder");
 
@@ -500,6 +516,17 @@ mod tests {
         assert_eq!(prompt.token_ids.iter().filter(|&&id| id == 100).count(), 1);
         assert_eq!(prompt.token_ids.last().copied(), Some(100));
 
+        let state = json!({"message": "Zürich ☕", "count": 3});
+        let encoded = pb.encode_state(&state).unwrap();
+        for question in [
+            crate::server::build_guard_noul_question(&crate::server::ScanMode::WebContent),
+            crate::server::build_guard_category_question(),
+        ] {
+            let shared = pb.build_with_state(&encoded, &question, None).unwrap();
+            let single = pb.build_prompt(&state, &question, None).unwrap();
+            assert_eq!(single.token_ids, shared.token_ids);
+            assert_eq!(single.temperature, shared.temperature);
+        }
         // 2. Duplicate option labels rejected
         let dup = pb.build_prompt(
             &json!("x"),
@@ -520,7 +547,9 @@ mod tests {
         // 3. Full-coverage chunking refuses silent truncation when exceeding max_chunks
         let long = "hello world ".repeat(500);
         assert!(pb.chunk_text_full_coverage(&long, 50, 10, 2).is_err());
-        let ok_chunks = pb.chunk_text_full_coverage(&long, 200, 20, 16).expect("fits");
+        let ok_chunks = pb
+            .chunk_text_full_coverage(&long, 200, 20, 16)
+            .expect("fits");
         assert!(!ok_chunks.is_empty());
     }
 }

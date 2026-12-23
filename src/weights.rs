@@ -10,12 +10,14 @@ use std::path::Path;
 
 pub enum LinearWeight {
     Fp8 {
+        input_scale: Option<f32>,
         weight: DeviceBuf,       // [out_dim, in_dim] F8_E4M3
         weight_scale: DeviceBuf, // [1] F32 device scalar for cuBLASLt
         out_dim: usize,
         in_dim: usize,
     },
     Nvfp4 {
+        input_scale: Option<f32>,
         weight: DeviceBuf,          // [out_dim, in_dim / 2] U8
         weight_scale_sw: DeviceBuf, // [out_dim, in_dim / 16] F8_E4M3 swizzled 128x4 for cuBLASLt VEC16_UE4M3
         weight_scale_2: f32,
@@ -44,7 +46,7 @@ impl LinearWeight {
 /// Swizzle logical `[rows, k_blocks]` row-major `UE4M3` scale factors into NVIDIA Blackwell's
 /// `128x4` tile layout expected by `CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3`.
 pub fn swizzle_nvfp4_scales(raw: &[u8], rows: usize, k_blocks: usize) -> Result<Vec<u8>> {
-    if rows == 0 || k_blocks == 0 || rows % 128 != 0 || k_blocks % 4 != 0 {
+    if rows == 0 || k_blocks == 0 || !rows.is_multiple_of(128) || !k_blocks.is_multiple_of(4) {
         bail!(
             "NVFP4 swizzle requires non-zero rows ({}) % 128 == 0 and k_blocks ({}) % 4 == 0",
             rows,
@@ -152,6 +154,7 @@ impl ModelWeights {
         model_dir: &Path,
         cfg: &ModelConfig,
         candidate_token_ids: &[u32],
+        checkpoint_scaling: bool,
     ) -> Result<Self> {
         let st_path = model_dir.join("model.safetensors");
         let file = File::open(&st_path)
@@ -161,7 +164,10 @@ impl ModelWeights {
         let mmap_base = mmap.as_ptr() as usize;
 
         let st = SafeTensors::deserialize(&mmap).with_context(|| {
-            format!("Failed to parse safetensors header in {}", st_path.display())
+            format!(
+                "Failed to parse safetensors header in {}",
+                st_path.display()
+            )
         })?;
 
         // 1. Validate embed_tokens on CPU mmap (zero GPU VRAM!)
@@ -210,7 +216,11 @@ impl ModelWeights {
         for &tid in candidate_token_ids {
             let idx = tid as usize;
             if idx >= cfg.vocab_size {
-                bail!("Candidate token_id {} >= vocab_size {}", tid, cfg.vocab_size);
+                bail!(
+                    "Candidate token_id {} >= vocab_size {}",
+                    tid,
+                    cfg.vocab_size
+                );
             }
             let start = idx
                 .checked_mul(embed_row_bytes)
@@ -220,7 +230,7 @@ impl ModelWeights {
                 .ok_or_else(|| anyhow::anyhow!("lm_head end overflow"))?;
             let row_slice = &lm_bytes[start..end];
             let mut row_f32 = Vec::with_capacity(cfg.hidden_size);
-            for chunk in row_slice.chunks_exact(2) {
+            for chunk in row_slice.as_chunks::<2>().0 {
                 let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
                 row_f32.push(bf16::from_bits(bits).to_f32());
             }
@@ -257,6 +267,7 @@ impl ModelWeights {
                 cfg.hidden_size,
                 &mut fp8_count,
                 &mut nvfp4_count,
+                checkpoint_scaling,
             )? {
                 fused_qkv_layers += 1;
                 QkvWeights::Fused(fused)
@@ -269,6 +280,7 @@ impl ModelWeights {
                         cfg.hidden_size,
                         &mut fp8_count,
                         &mut nvfp4_count,
+                        checkpoint_scaling,
                     )?,
                     k: upload_linear(
                         &st,
@@ -277,6 +289,7 @@ impl ModelWeights {
                         cfg.hidden_size,
                         &mut fp8_count,
                         &mut nvfp4_count,
+                        checkpoint_scaling,
                     )?,
                     v: upload_linear(
                         &st,
@@ -285,6 +298,7 @@ impl ModelWeights {
                         cfg.hidden_size,
                         &mut fp8_count,
                         &mut nvfp4_count,
+                        checkpoint_scaling,
                     )?,
                 }
             };
@@ -296,6 +310,7 @@ impl ModelWeights {
                 cfg.hidden_size,
                 &mut fp8_count,
                 &mut nvfp4_count,
+                checkpoint_scaling,
             )?;
             let post_attention_layernorm = upload_bf16_1d(
                 &st,
@@ -307,10 +322,14 @@ impl ModelWeights {
             let u_pref = format!("{p}.mlp.up_proj");
             let gate_up = if let Some(fused) = try_upload_fused_linear(
                 &st,
-                &[(&g_pref, cfg.intermediate_size), (&u_pref, cfg.intermediate_size)],
+                &[
+                    (&g_pref, cfg.intermediate_size),
+                    (&u_pref, cfg.intermediate_size),
+                ],
                 cfg.hidden_size,
                 &mut fp8_count,
                 &mut nvfp4_count,
+                checkpoint_scaling,
             )? {
                 fused_mlp_layers += 1;
                 GateUpWeights::Fused(fused)
@@ -323,6 +342,7 @@ impl ModelWeights {
                         cfg.hidden_size,
                         &mut fp8_count,
                         &mut nvfp4_count,
+                        checkpoint_scaling,
                     )?,
                     up: upload_linear(
                         &st,
@@ -331,6 +351,7 @@ impl ModelWeights {
                         cfg.hidden_size,
                         &mut fp8_count,
                         &mut nvfp4_count,
+                        checkpoint_scaling,
                     )?,
                 }
             };
@@ -342,6 +363,7 @@ impl ModelWeights {
                 cfg.intermediate_size,
                 &mut fp8_count,
                 &mut nvfp4_count,
+                checkpoint_scaling,
             )?;
 
             let layer = TransformerLayerWeights {
@@ -454,10 +476,22 @@ fn try_upload_fused_linear(
     in_dim: usize,
     fp8_count: &mut usize,
     nvfp4_count: &mut usize,
+    checkpoint_scaling: bool,
 ) -> Result<Option<LinearWeight>> {
     if parts.is_empty() {
         return Ok(None);
     }
+    let input_scale = if checkpoint_scaling {
+        let first = read_scalar_f32(st, &format!("{}.input_scale", parts[0].0))?;
+        for &(prefix, _) in &parts[1..] {
+            if read_scalar_f32(st, &format!("{prefix}.input_scale"))? != first {
+                return Ok(None);
+            }
+        }
+        Some(first)
+    } else {
+        None
+    };
     let first_w = st
         .tensor(&format!("{}.weight", parts[0].0))
         .with_context(|| format!("Missing {}.weight", parts[0].0))?;
@@ -466,7 +500,11 @@ fn try_upload_fused_linear(
 
     match dtype {
         Dtype::F8_E4M3 => {
-            if total_out == 0 || total_out % 8 != 0 || in_dim == 0 || in_dim % 16 != 0 {
+            if total_out == 0
+                || !total_out.is_multiple_of(8)
+                || in_dim == 0
+                || !in_dim.is_multiple_of(16)
+            {
                 return Ok(None);
             }
             let base_scale = read_scalar_f32(st, &format!("{}.weight_scale", parts[0].0))?;
@@ -501,6 +539,7 @@ fn try_upload_fused_linear(
             let weight_scale = DeviceBuf::from_host_bytes(&base_scale.to_le_bytes())?;
             *fp8_count += parts.len();
             Ok(Some(LinearWeight::Fp8 {
+                input_scale,
                 weight,
                 weight_scale,
                 out_dim: total_out,
@@ -508,7 +547,11 @@ fn try_upload_fused_linear(
             }))
         }
         Dtype::U8 => {
-            if total_out < 128 || total_out % 128 != 0 || in_dim < 64 || in_dim % 64 != 0 {
+            if total_out < 128
+                || !total_out.is_multiple_of(128)
+                || in_dim < 64
+                || !in_dim.is_multiple_of(64)
+            {
                 return Ok(None);
             }
             let k_blocks = in_dim / 16;
@@ -572,6 +615,7 @@ fn try_upload_fused_linear(
             let weight_scale_sw = DeviceBuf::from_host_bytes(&swizzled)?;
             *nvfp4_count += parts.len();
             Ok(Some(LinearWeight::Nvfp4 {
+                input_scale,
                 weight,
                 weight_scale_sw,
                 weight_scale_2: base_scale_2,
@@ -590,7 +634,13 @@ fn upload_linear(
     in_dim: usize,
     fp8_count: &mut usize,
     nvfp4_count: &mut usize,
+    checkpoint_scaling: bool,
 ) -> Result<LinearWeight> {
+    let input_scale = if checkpoint_scaling {
+        Some(read_scalar_f32(st, &format!("{prefix}.input_scale"))?)
+    } else {
+        None
+    };
     let w_name = format!("{prefix}.weight");
     let w = st
         .tensor(&w_name)
@@ -598,7 +648,11 @@ fn upload_linear(
 
     match w.dtype() {
         Dtype::F8_E4M3 => {
-            if out_dim == 0 || out_dim % 8 != 0 || in_dim == 0 || in_dim % 16 != 0 {
+            if out_dim == 0
+                || !out_dim.is_multiple_of(8)
+                || in_dim == 0
+                || !in_dim.is_multiple_of(16)
+            {
                 bail!(
                     "FP8 layer {w_name} requires out_dim ({}) % 8 == 0 and in_dim ({}) % 16 == 0",
                     out_dim,
@@ -618,6 +672,7 @@ fn upload_linear(
             let weight_scale = DeviceBuf::from_host_bytes(&ws_val.to_le_bytes())?;
             *fp8_count += 1;
             Ok(LinearWeight::Fp8 {
+                input_scale,
                 weight,
                 weight_scale,
                 out_dim,
@@ -625,7 +680,11 @@ fn upload_linear(
             })
         }
         Dtype::U8 => {
-            if out_dim < 128 || out_dim % 128 != 0 || in_dim < 64 || in_dim % 64 != 0 {
+            if out_dim < 128
+                || !out_dim.is_multiple_of(128)
+                || in_dim < 64
+                || !in_dim.is_multiple_of(64)
+            {
                 bail!(
                     "NVFP4 layer {w_name} requires out_dim ({}) % 128 == 0 and in_dim ({}) % 64 == 0",
                     out_dim,
@@ -665,6 +724,7 @@ fn upload_linear(
             let weight_scale_sw = DeviceBuf::from_host_bytes(&swizzled)?;
             *nvfp4_count += 1;
             Ok(LinearWeight::Nvfp4 {
+                input_scale,
                 weight,
                 weight_scale_sw,
                 weight_scale_2,

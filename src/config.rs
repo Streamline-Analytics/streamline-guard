@@ -170,7 +170,9 @@ impl ModelConfig {
         }
         if self.num_attention_heads == 0
             || self.num_key_value_heads == 0
-            || self.num_attention_heads % self.num_key_value_heads != 0
+            || !self
+                .num_attention_heads
+                .is_multiple_of(self.num_key_value_heads)
         {
             bail!(
                 "Invalid GQA head configuration: {} q heads / {} kv heads",
@@ -236,10 +238,8 @@ impl ModelConfig {
             );
         }
 
-        let inv_freq_interpolation: Vec<f64> = pos_freqs
-            .iter()
-            .map(|&f| 1.0 / (rp.factor * f))
-            .collect();
+        let inv_freq_interpolation: Vec<f64> =
+            pos_freqs.iter().map(|&f| 1.0 / (rp.factor * f)).collect();
 
         let find_correction_dim = |num_rotations: f64| -> f64 {
             (dim as f64
@@ -276,8 +276,8 @@ impl ModelConfig {
                 0.1 * mscale * scale.ln() + 1.0
             }
         };
-        let mscale = (get_mscale(rp.factor, rp.mscale) / get_mscale(rp.factor, rp.mscale_all_dim))
-            as f32;
+        let mscale =
+            (get_mscale(rp.factor, rp.mscale) / get_mscale(rp.factor, rp.mscale_all_dim)) as f32;
 
         (inv_freq, mscale)
     }

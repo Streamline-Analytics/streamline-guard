@@ -1,0 +1,49 @@
+name: Blackwell GPU validation
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blackwell-validation
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    # A tag can run this job once a runner and its model directory are configured.
+    if: github.event_name == 'workflow_dispatch' || vars.STREAMLINE_GUARD_MODEL_DIR != ''
+    runs-on: [self-hosted, linux, blackwell]
+    timeout-minutes: 30
+    env:
+      STREAMLINE_GUARD_CUDA_ARCH: ${{ vars.STREAMLINE_GUARD_CUDA_ARCH || 'sm_121a' }}
+      STREAMLINE_GUARD_MODEL_DIR: ${{ vars.STREAMLINE_GUARD_MODEL_DIR }}
+      STREAMLINE_GUARD_MAX_SEQ_LEN: '4096'
+      STREAMLINE_GUARD_SCALING: checkpoint
+      STREAMLINE_GUARD_PACK: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and validate on the release GPU
+        run: |
+          nvidia-smi
+          cargo build --release --locked
+          for mode in dynamic checkpoint; do
+            ./target/release/streamline-guard --scaling "$mode" self-test
+          done
+          ./target/release/streamline-guard --pack --max-seq-len 1024 self-test
+          ./target/release/streamline-guard --pack self-test
+          STREAMLINE_GUARD_PROFILE=1 ./target/release/streamline-guard profile
+      - name: Compare solo and combined scores on the pinned test split
+        run: |
+          python3 -c 'import pyarrow.parquet'
+          dataset="$RUNNER_TEMP/guard-test.parquet"
+          curl --fail --location --retry 3 --proto '=https' \
+            'https://huggingface.co/datasets/harness-hub/safeagents-judge-bench/resolve/c71a3e14081d683b72fd332a32e9fa253fe96a48/data/test-00000-of-00001.parquet' -o "$dataset"
+          echo "bb09723e15ef951d5194306efc56440be5ec88af43cf3095ad95db221624b557  $dataset" | sha256sum --check
+          STREAMLINE_GUARD_WARMUP=128,384,2252 python3 bench/load_guard.py \
+            --binary ./target/release/streamline-guard --samples 2 --dataset "$dataset"

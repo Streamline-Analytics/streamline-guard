@@ -23,9 +23,9 @@ fn main() {
     let obj_path = out_dir.join("kernels.o");
     let lib_path = out_dir.join("libnemotron_kernels.a");
 
-    // DGX Spark is Blackwell GB10 (sm_121). Default compiles sm_120 SASS + compute_120 PTX
-    // (portable across Blackwell sm_120/sm_121 without relying on unstable arch flags).
-    let arch = env::var("STREAMLINE_GUARD_CUDA_ARCH").unwrap_or_else(|_| "sm_120".to_string());
+    // The B200 cannot use compute_120 PTX. Include its native image in portable builds.
+    let explicit = env::var("STREAMLINE_GUARD_CUDA_ARCH").ok();
+    let arch = explicit.as_deref().unwrap_or("sm_120");
     let valid_arch = arch
         .strip_prefix("sm_")
         .or_else(|| arch.strip_prefix("compute_"))
@@ -42,8 +42,10 @@ fn main() {
         arch
     );
 
-    let gencode = if arch == "sm_120" {
+    let gencode = if explicit.is_none() {
         vec![
+            "-gencode".to_string(),
+            "arch=compute_100,code=sm_100".to_string(),
             "-gencode".to_string(),
             "arch=compute_120,code=sm_120".to_string(),
             "-gencode".to_string(),
@@ -80,7 +82,10 @@ fn main() {
         .arg(&obj_path)
         .status()
         .expect("Failed to run ar");
-    assert!(ar_status.success(), "ar failed creating libnemotron_kernels.a");
+    assert!(
+        ar_status.success(),
+        "ar failed creating libnemotron_kernels.a"
+    );
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=nemotron_kernels");

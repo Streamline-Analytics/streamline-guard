@@ -250,7 +250,7 @@
       const s = data.stats || {};
       const h = data.ring_counts || {};
       const totalScans = (s.scan_safe || 0) + (s.scan_flag || 0) + (s.scan_block || 0);
-      const sessionScans = s.session_scans != null ? s.session_scans : totalScans;
+      const sessionScans = s.session_scans ?? totalScans;
 
       $("statusDot").classList.remove("err");
       $("headerSub").textContent =
@@ -259,7 +259,7 @@
         " · native Blackwell FP8+NVFP4";
 
       $("kTotal").textContent = String(totalScans);
-      $("kUptime").textContent = "this session: " + String(sessionScans) + " · uptime " + fmtUptime(s.uptime_secs);
+      $("kUptime").textContent = String(sessionScans) + " scans this session · uptime " + fmtUptime(s.uptime_secs);
       $("kBlock").textContent = String(s.scan_block ?? 0);
       $("kBlockHist").textContent = "in loaded history: " + String(h.block ?? 0);
       $("kFlag").textContent = String(s.scan_flag ?? 0);

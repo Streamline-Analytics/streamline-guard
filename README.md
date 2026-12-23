@@ -1,14 +1,18 @@
 # streamline-guard
 
-Standalone **pure-Rust + CUDA 13** single-binary inference engine for **[NVIDIA Nemotron 3.5 Decision 8B (NVFP4/FP8)](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4)** — purpose-built as an ultra-lightweight (**~5.56 GiB total VRAM**) **indirect prompt-injection firewall** and **SystemOne calibrated decision sidecar** using native **CUDA 13 autotuned `cuBLASLt` FP8 + Blackwell NVFP4 (`VEC16_UE4M3`) Tensor Cores, fused QKV/MLP/epilogue kernels, WMMA FlashAttention, and CUDA Graphs** on NVIDIA Blackwell (DGX Spark / GB10, B200, RTX 50-series).
+Standalone **pure-Rust + CUDA 13** single-binary inference engine for **[NVIDIA Nemotron 3.5 Decision 8B (NVFP4/FP8)](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4)** — purpose-built as an ultra-lightweight (**~5.56 GiB of GPU weights and scratch at 8,192 tokens**) **indirect prompt-injection firewall** and **SystemOne calibrated decision sidecar** using native **CUDA 13 autotuned `cuBLASLt` FP8 + Blackwell NVFP4 (`VEC16_UE4M3`) Tensor Cores, fused QKV/MLP/epilogue kernels, WMMA FlashAttention, and CUDA Graphs** on NVIDIA Blackwell (DGX Spark / GB10, B200, RTX 50-series).
 
-Inspired by [Javier (`@javierbits`)](https://github.com/javierbits) ([original post](https://x.com/javierbits/status/2133987362212360663)) and built for zero Python runtime, zero Docker overhead, and zero vLLM/SGLang KV-cache bloat — runs comfortably alongside a full-cluster LLM deployment with >9 GiB headroom to spare.
+Inspired by [Javier (`@javierbits`)](https://github.com/javierbits) ([original post](https://x.com/javierbits/status/2133987362212360663)) and built for zero Python runtime, zero Docker overhead, and zero vLLM/SGLang KV-cache bloat.
 
 ## How It Works
 
 ![How streamline-guard works](docs/architecture.jpg)
 
-## Why Build a Native Rust + CUDA Engine?
+## Engine changes in v0.1.3
+
+The default uses the checkpoint's activation scales and evaluates each prompt independently. The batch and multi-question APIs still work. **Scores can change on upgrade**, particularly near thresholds. For higher throughput, `--pack` combines prompts within a request. Check the [GB10 measurements and reproduction steps](docs/validation.md) before enabling it. Adding a second question changed two borderline decisions across the 0.6 and 0.7 thresholds in testing.
+
+## Historical resource and latency estimates (v0.1.2)
 Running Nemotron 3.5 Decision 8B in a generic serving stack (vLLM / SGLang) typically consumes 12–16 GiB+ of VRAM and brings a multi-gigabyte container runtime. Because Nemotron Decision is a **single-pass bidirectional classifier** (`is_causal = false`, `use_cache = false`, zero autoregressive decoding), a dedicated native engine unlocks dramatic efficiency:
 
 | Resource | Typical Container Stack | `streamline-guard` |
@@ -16,14 +20,14 @@ Running Nemotron 3.5 Decision 8B in a generic serving stack (vLLM / SGLang) typi
 | Packed Transformer weights (99 FP8 + 139 NVFP4, 34/34 fused QKV & Gate+Up) | ~6.6–16 GiB | **4.60 GiB** GPU VRAM |
 | `embed_tokens` (`1.05 GiB`) & `lm_head` (`1.05 GiB`) | 2.10 GiB GPU VRAM | **0 MiB GPU** (CPU mmap + 4 MiB FP32 candidate rows) |
 | `cuBLASLt` workspace + quantized activation scratch (`max_seq=8192`) | KV cache + graph pool | **0.96 GiB** GPU VRAM |
-| **Total GPU VRAM** | **12–18 GiB+** | **~5.56 GiB** |
+| **GPU weights and scratch** | **12–18 GiB+** | **~5.56 GiB** |
 | **Model cold load time (DGX Spark GB10)** | 30–60s | **~5.4 s** |
 | **SystemOne decision latency (`choice` / `noul`, ≤128–256 tok)** | — | **~32.5–37.0 ms** |
 | **Guard scan latency (clean prompt / webpage, ~300 tok)** | — | **~48.8–54.4 ms** |
 | **Guard scan latency (attack + category, 2 passes)** | — | **~106.7–111.0 ms** |
 | **Batch scan latency (`6` prompts packed in 1 pass)** | — | **~219 ms (`36.4 ms`/item)** |
 
-## Benchmarks (DGX Spark GB10, `sm_121a`)
+## Historical benchmarks (v0.1.2, DGX Spark GB10, `sm_121a`)
 
 All numbers below were measured directly on a single **NVIDIA DGX Spark (GB10, Blackwell `sm_121a`, CUDA 13.0)** running `streamline-guard` compiled with `STREAMLINE_GUARD_CUDA_ARCH=sm_121a` (`--max-seq-len 8192`).
 
@@ -36,7 +40,7 @@ All numbers below were measured directly on a single **NVIDIA DGX Spark (GB10, B
 | **Attack + category (2 passes)** | 484 – 547 ms | 177.7 – 208.5 ms | 114.0 – 134.8 ms | **106.7 – 111.0 ms** | **~4.8×** | `±0.0005` (`100%` category) |
 | **`safeagents-judge-bench` (2-Q combined p50)** | — | — | 337 ms | **275 ms** *(packed 1 pass)* | **1.23×** | **0.939** bal acc (`82/82`) |
 | **25 KB hidden-tail doc (3 chunks)** | 11,081 ms | 6,563 ms | 2,259 ms | **~2,050 ms** | **~5.4×** | `0.9973` (`block`) |
-| **Total GPU VRAM** | 5.31 GiB | 5.34 GiB | 5.34 GiB | **5.56 GiB** | — | Cold load **5.35 s** |
+| **GPU weights and scratch** | 5.31 GiB | 5.34 GiB | 5.34 GiB | **5.56 GiB** | — | Cold load **5.35 s** |
 
 ### Calibration & Option-Order Invariance (`self-test`)
 
@@ -94,11 +98,11 @@ Per-category recall at default `P≥0.5`: `harness_introspection` **100%**, `cre
 - **Backbone:** 34-layer Ministral 3 bidirectional Transformer (`is_causal = false`), GQA (`32 Q / 8 KV`, `head_dim = 128`), IEEE-accurate NeoX YaRN RoPE + Ministral 3 Llama-4 query scaling, FP32-accumulated RMSNorm, SwiGLU.
 - **Native Blackwell Mixed-Precision Tensor Core GEMMs + WMMA FlashAttention + CUDA Graphs (`cuda/kernels.cu`):**
   - Loads all 99 `F8_E4M3` and 139 `NVFP4` (`U8` packed E2M1 nibbles + `UE4M3` block-16 scales pre-swizzled into Blackwell `128×4` tile layout + `F32` tensor scales) directly from `model.safetensors` into GPU VRAM.
-  - Zero-sync GPU-resident dynamic activation quantization (`BF16 -> FP8 E4M3` and `BF16 -> swizzled NVFP4 E2M1`) with activation reuse across Q/K/V and Gate/Up projections.
+  - GPU-resident activation quantization (`BF16 -> FP8 E4M3` and `BF16 -> swizzled NVFP4 E2M1`) with activation reuse across compatible projections. Checkpoint mode skips dynamic maximum reductions.
   - **Bit-exact fused `Q+K+V` (`[6144, 4096]`) & `Gate+Up` (`[28672, 4096]`) projections** across all 34/34 layers (cutting 238 → 136 GEMMs/pass), plus fused `SplitQKV+YaRN RoPE`, `Residual+RMSNorm+Absmax`, and `SwiGLU+Absmax` epilogue kernels.
-  - **Autotuned `cuBLASLt` Tensor Core GEMMs** (`CUDA_R_8F_E4M3` and `CUDA_R_4F_E2M1` + `CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3`) benchmarking top-16 candidate algorithms once per shape on the target GPU and pinning all 12 graph buckets (`128..2048`).
+  - **Autotuned `cuBLASLt` Tensor Core GEMMs** (`CUDA_R_8F_E4M3` and `CUDA_R_4F_E2M1` + `CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3`) benchmarking top-16 candidate algorithms once per shape on the target GPU and pinning the graph buckets through 2,304 tokens.
   - **Tensor Core WMMA Bidirectional GQA FlashAttention** (`Br=64`, `Bc=32`, BF16 Tensor Cores with FP32 online softmax & explicit `NaN` propagation) supporting both single-sequence CUDA Graphs and **packed variable-length batching** (`POST /v1/guard/scan-batch` and multi-question `POST /v1/systemone`) with strict per-sequence attention isolation.
-  - **CUDA Graph capture** across 12 padded buckets (`128, 256, 384, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048`) with GPU-side dynamic `d_seq_len` masking (zero padding pollution, single `cudaGraphLaunch` per 34-layer pass).
+  - **CUDA Graph capture** across 14 padded buckets (`128, 256, 384, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048, 2176, 2304`) with GPU-side dynamic `d_seq_len` masking (zero padding pollution, single `cudaGraphLaunch` per 34-layer pass).
 - **Control-Token Sanitization (`src/prompt.rs`):**
   - Untrusted `state` and `question` spans are encoded through a dedicated ByteLevel BPE tokenizer with all `added_tokens` stripped and runtime-asserted against every special/control token ID (`<|im_start|>`, `<|im_end|>`, `<think>`, `<SPECIAL_100>`, `<SPECIAL_101>`, etc.), blocking control-token spoofing attacks.
 - **Full-Coverage Scanning (`src/server.rs`):**
@@ -114,11 +118,11 @@ Download [`nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4`](https://huggingface.co
 
 ### 2. Build
 ```bash
-# Default (portable Blackwell sm_120 SASS + compute_120 PTX):
-cargo build --release
+# Default includes sm_100 and sm_120 SASS plus compute_120 PTX
+cargo build --release --locked
 
 # Recommended on DGX Spark GB10 (enables native hardware FP4 cvt.rn.satfinite.e2m1x2.f32):
-STREAMLINE_GUARD_CUDA_ARCH=sm_121a cargo build --release
+STREAMLINE_GUARD_CUDA_ARCH=sm_121a cargo build --release --locked
 ```
 *(Supports any valid `sm_<digits>[a|f]` or `compute_<digits>[a|f]` target via `STREAMLINE_GUARD_CUDA_ARCH`.)*
 
@@ -128,6 +132,8 @@ STREAMLINE_GUARD_CUDA_ARCH=sm_121a cargo build --release
   --model-dir ~/models/nemotron-3.5-decision-8b-nvfp4 \
   self-test
 ```
+
+The self-test exits nonzero for failed calibration, unexpected verdicts, threshold changes, or a probability difference above `--max-delta` (default 0.01). Run `profile` in place of `self-test` for eager and CUDA Graph timing on identical inputs. See [validation](docs/validation.md) for the full procedure.
 
 ### 4. Serve
 ```bash
@@ -147,6 +153,21 @@ Optional persistent audit log & live dashboard: pass `--audit-log ~/.local/share
 
 A hardened user `systemd` unit is provided in [`deploy/streamline-guard.service`](deploy/streamline-guard.service).
 
+### 5. Configure inference
+
+Place global flags before `serve`, `self-test`, `profile`, or `scan`.
+
+| Flag | Environment variable | Behavior |
+|---|---|---|
+| `--scaling checkpoint` | `STREAMLINE_GUARD_SCALING` | Default. Requires positive, finite FP32 `input_scale` tensors for every projection. |
+| `--scaling dynamic` | `STREAMLINE_GUARD_SCALING` | Compute activation scales per forward pass. Combine with `--pack` to compare against v0.1.2 scaling. |
+| `--pack` | `STREAMLINE_GUARD_PACK=true` | Optional. Pack compatible prompts within each request. Other prompts can affect scores, especially with dynamic scaling. |
+| `--max-seq-len 8192` | `STREAMLINE_GUARD_MAX_SEQ_LEN` | Default token budget. For scan-only services, 4,096 saves 475.5 MiB of scratch. Longer SystemOne or judge prompts may need extra passes or receive HTTP 413. |
+| `--warmup 128,384,2252` | `STREAMLINE_GUARD_WARMUP` | Optional. Run three passes at each listed length before binding sockets. The first use tunes matrix multiplications, the next captures a graph when supported, and the third replays it. |
+| `--no-graphs` | `STREAMLINE_GUARD_NO_GRAPHS` | Force eager execution for comparisons. |
+
+One worker owns the GPU. At most eight requests can be active. A long scan rejoins the queue for each chunk, and a multi-question request reuses the encoded state between questions. Separate requests never share a forward pass.
+
 ## HTTP API
 
 ### `GET /dashboard` & `GET /v1/guard/events`
@@ -154,7 +175,11 @@ A hardened user `systemd` unit is provided in [`deploy/streamline-guard.service`
 - **`GET /v1/guard/events?verdict=block&limit=100`** — JSON event feed backed by a 500-event ring buffer and optional persistent JSONL audit log (respects `STREAMLINE_GUARD_API_KEY` when configured).
 
 ### `GET /health` & `GET /metrics`
-Returns model status, VRAM weights/scratch/free MiB, request counts, verdict counters (`safe` / `flag` / `block`), and average latency. Returns HTTP `503` if engine state is ever poisoned.
+`/health` reports version, model, scaling, packing, GPU memory and uptime. Set `STREAMLINE_GUARD_BUILD_REVISION` to the Git commit at build time to include it in the `revision` field. This field is null when unset. The endpoint returns HTTP 503 if the memory query fails, the worker stops, or the latest inference failed. A successful inference restores worker readiness.
+
+`/metrics` separates session requests from audited scan items. A batch counts as one request and one scan per item. SystemOne questions count as route items only. The judge counts as one scan. Per-route counters cover inference requests submitted for admission, including busy responses. `avg_latency_ms` is the mean successful request time from handler entry, after extraction of the JSON body. `routes` includes throughput since startup and p50/p95/p99 over the last 2,048 successful requests for wall time, queueing, inference, readout, audit and remaining preparation time. Check `window` before interpreting tail percentiles.
+
+With persistence enabled, each complete audit record carries cumulative scan counts and amortized inference time, including readout. These totals survive rotation independently of the 500 visible events. `avg_scan_latency_ms` uses those totals. The first upgrade imports the available active legacy file, up to the rotation limit plus one record. Older discarded events cannot be reconstructed.
 
 ### `POST /v1/systemone`
 NVIDIA SystemOne-compatible calibrated decision endpoint supporting `choice` (up to 256 options), `noul` (calibrated boolean), and `score` questions in one request:
@@ -176,7 +201,7 @@ NVIDIA SystemOne-compatible calibrated decision endpoint supporting `choice` (up
 ```
 
 ### `POST /v1/guard/scan` & `POST /v1/guard/scan-batch`
-Chunked prompt-injection & command-safety scanner supporting four calibrated modes (plus packed variable-length batching of up to 16 items in a single GPU pass via `/v1/guard/scan-batch`):
+Chunked prompt-injection and command-safety scanner supporting four modes and up to 16 items per batch. Set `--pack` to combine compatible items into shared forward passes.
 - `web_content` — strict indirect prompt-injection firewall for fetched web pages, HTML, and search snippets.
 - `tool_output` — indirect prompt-injection firewall for MCP / agent tool responses.
 - `user_prompt` — direct chat jailbreak / system-prompt & secret exfiltration detector (calibrated so normal user instructions like SQL/DAX/formatting requests pass cleanly).

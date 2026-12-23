@@ -12,7 +12,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 pub const MAX_RING_EVENTS: usize = 500;
 const MAX_SNIPPET_CHARS: usize = 400;
 const MAX_AUDIT_FILE_BYTES: u64 = 20 * 1024 * 1024; // 20 MiB rotation threshold
-const MAX_RELOAD_TAIL_BYTES: u64 = 2 * 1024 * 1024; // Read at most last 2 MiB on startup
+const MAX_RELOAD_TAIL_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEvent {
@@ -31,6 +31,9 @@ pub struct AuditEvent {
     pub latency_ms: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snippet: Option<String>,
+    // Only stored on disk. A single complete line survives rotation and bounded tail reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cumulative: Option<AuditSummary>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -41,7 +44,7 @@ pub struct RingCounts {
     pub block: usize,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct AuditSummary {
     pub total: u64,
     pub safe: u64,
@@ -50,7 +53,23 @@ pub struct AuditSummary {
     pub total_latency_us: u64,
 }
 
+impl AuditSummary {
+    fn record(&mut self, ev: &AuditEvent) {
+        self.total = self.total.saturating_add(1);
+        let count = match ev.verdict.as_str() {
+            "block" => &mut self.block,
+            "flag" => &mut self.flag,
+            _ => &mut self.safe,
+        };
+        *count = count.saturating_add(1);
+        self.total_latency_us = self
+            .total_latency_us
+            .saturating_add((ev.latency_ms * 1000.0).round() as u64);
+    }
+}
+
 struct AuditInner {
+    summary: AuditSummary,
     next_id: u64,
     ring: VecDeque<AuditEvent>,
 }
@@ -82,20 +101,14 @@ impl AuditLog {
                     }
                 }
             }
-            match load_recent_events(path, MAX_RELOAD_TAIL_BYTES) {
+            match load_history(path) {
                 Ok(loaded) => {
-                    for ev in loaded {
+                    for mut ev in loaded {
                         next_id = next_id.max(ev.id.saturating_add(1));
-                        loaded_summary.total = loaded_summary.total.saturating_add(1);
-                        match ev.verdict.as_str() {
-                            "block" => loaded_summary.block = loaded_summary.block.saturating_add(1),
-                            "flag" => loaded_summary.flag = loaded_summary.flag.saturating_add(1),
-                            _ => loaded_summary.safe = loaded_summary.safe.saturating_add(1),
-                        }
-                        if ev.latency_ms.is_finite() && ev.latency_ms > 0.0 {
-                            let us = (ev.latency_ms * 1000.0).round() as u64;
-                            loaded_summary.total_latency_us =
-                                loaded_summary.total_latency_us.saturating_add(us);
+                        if let Some(summary) = ev.cumulative.take() {
+                            loaded_summary = summary;
+                        } else {
+                            loaded_summary.record(&ev);
                         }
                         if ring.len() == MAX_RING_EVENTS {
                             ring.pop_front();
@@ -120,12 +133,20 @@ impl AuditLog {
             file_path,
             loaded_summary,
             file_lock: Mutex::new(()),
-            inner: Mutex::new(AuditInner { next_id, ring }),
+            inner: Mutex::new(AuditInner {
+                summary: loaded_summary,
+                next_id,
+                ring,
+            }),
         }
     }
 
     pub fn loaded_summary(&self) -> AuditSummary {
         self.loaded_summary
+    }
+
+    pub fn summary(&self) -> AuditSummary {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).summary
     }
 
     pub fn is_persistent(&self) -> bool {
@@ -175,7 +196,7 @@ impl AuditLog {
             let id = guard.next_id;
             guard.next_id = guard.next_id.saturating_add(1);
 
-            let ev = AuditEvent {
+            let mut ev = AuditEvent {
                 id,
                 timestamp_ms: now_ms,
                 timestamp_utc: format_utc_iso8601(now_ms),
@@ -190,12 +211,15 @@ impl AuditLog {
                 prompt_tokens,
                 latency_ms: (latency_ms * 10.0).round() / 10.0,
                 snippet,
+                cumulative: None,
             };
 
             if guard.ring.len() == MAX_RING_EVENTS {
                 guard.ring.pop_front();
             }
+            guard.summary.record(&ev);
             guard.ring.push_back(ev.clone());
+            ev.cumulative = Some(guard.summary);
             ev
         };
 
@@ -351,7 +375,10 @@ pub fn format_utc_iso8601(ms: u64) -> String {
 fn create_dir_secure(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
     }
     #[cfg(not(unix))]
     {
@@ -451,6 +478,19 @@ fn append_event_jsonl(path: &Path, event: &AuditEvent) -> std::io::Result<()> {
     file.flush()
 }
 
+fn load_history(path: &Path) -> std::io::Result<Vec<AuditEvent>> {
+    let tail = load_recent_events(path, MAX_RELOAD_TAIL_BYTES)?;
+    // Legacy logs predate cumulative totals. Import the active file once, up
+    // to the rotation limit plus one record. Future appends include a summary.
+    if !tail.iter().any(|event| event.cumulative.is_some())
+        && !tail.is_empty()
+        && fs::metadata(path)?.len() > MAX_RELOAD_TAIL_BYTES
+    {
+        return load_recent_events(path, MAX_AUDIT_FILE_BYTES + MAX_RELOAD_TAIL_BYTES);
+    }
+    Ok(tail)
+}
+
 fn load_recent_events(path: &Path, max_tail_bytes: u64) -> std::io::Result<Vec<AuditEvent>> {
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -500,9 +540,6 @@ fn load_recent_events(path: &Path, max_tail_bytes: u64) -> std::io::Result<Vec<A
                 events.push(ev);
             }
         }
-    }
-    if events.len() > MAX_RING_EVENTS {
-        events.drain(0..(events.len() - MAX_RING_EVENTS));
     }
     Ok(events)
 }
@@ -588,11 +625,59 @@ mod tests {
         assert!(all[1].snippet.is_none());
 
         let counts = log.ring_counts();
-        assert_eq!((counts.total, counts.safe, counts.flag, counts.block), (2, 1, 0, 1));
+        assert_eq!(
+            (counts.total, counts.safe, counts.flag, counts.block),
+            (2, 1, 0, 1)
+        );
 
         let blocks = log.list_recent(Some("block"), 10);
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].id, 2);
+    }
+
+    #[test]
+    fn totals_survive_ring_eviction_restart_and_rotation() {
+        let path = std::env::temp_dir().join(format!(
+            "sg_history_{}_{}.jsonl",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let log = AuditLog::new(Some(path.clone()));
+        for i in 0..600 {
+            log.record_scan(
+                "safe",
+                0.01,
+                None,
+                None,
+                "test",
+                "local",
+                1,
+                1,
+                50,
+                if i < 100 { 100.0 } else { 10.0 },
+                None,
+            );
+        }
+        let log = AuditLog::new(Some(path.clone()));
+        assert_eq!(log.ring_counts().total, MAX_RING_EVENTS);
+        assert_eq!(log.loaded_summary().total, 600);
+        assert_eq!(log.loaded_summary().total_latency_us, 15_000_000);
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(MAX_AUDIT_FILE_BYTES)
+            .unwrap();
+        log.record_scan(
+            "flag", 0.5, None, None, "test", "local", 1, 1, 10, 2.0, None,
+        );
+        let log = AuditLog::new(Some(path.clone()));
+        assert_eq!(log.summary().total, 601);
+        assert_eq!(log.summary().safe, 600);
+        assert_eq!(log.summary().flag, 1);
+        assert_eq!(log.list_recent(None, 1)[0].id, 601);
+        fs::remove_file(path.with_extension("jsonl.1")).unwrap();
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -604,6 +689,7 @@ mod tests {
         ));
         let ev1 = AuditEvent {
             id: 1,
+            cumulative: None,
             timestamp_ms: 1000,
             timestamp_utc: format_utc_iso8601(1000),
             verdict: "block".into(),
@@ -640,10 +726,14 @@ mod tests {
         let ellipsis_pos = line1.find('…').unwrap();
         let tail_bytes = (content.len() - (ellipsis_pos + 1)) as u64;
         let loaded = load_recent_events(&tmp, tail_bytes).unwrap();
-        let _ = fs::remove_file(&tmp);
-
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].id, 2);
         assert_eq!(loaded[0].source_url, "https://b.invalid");
+        let count = MAX_RELOAD_TAIL_BYTES as usize / (line1.len() + 1) + 2;
+        fs::write(&tmp, format!("{line1}\n").repeat(count)).unwrap();
+        let migrated = AuditLog::new(Some(tmp.clone()));
+        assert_eq!(migrated.summary().total, count as u64);
+        assert_eq!(migrated.ring_counts().total, MAX_RING_EVENTS);
+        fs::remove_file(tmp).unwrap();
     }
 }

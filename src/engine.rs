@@ -1,6 +1,6 @@
 use crate::config::{validate_temperature, DecisionConfig, ModelConfig};
 use crate::cuda_ffi::{CudaContext, DeviceBuf};
-use crate::prompt::{BuiltPrompt, PromptBuilder, QuestionSpec};
+use crate::prompt::{BuiltPrompt, PromptBuilder, QuestionKind, QuestionSpec};
 use crate::weights::{GateUpWeights, LinearWeight, ModelWeights, QkvWeights};
 use anyhow::{bail, Result};
 use half::bf16;
@@ -15,14 +15,23 @@ const LT_WORKSPACE_BYTES: usize = 32 * 1024 * 1024; // 32 MiB cuBLASLt Tensor Co
 const WMMA_ATTN_BR: usize = 64;
 pub const MAX_BATCH_PROMPTS: usize = 32;
 const GRAPH_BUCKETS: &[usize] = &[
-    128, 256, 384, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048,
+    128, 256, 384, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048, 2176, 2304,
 ];
 
 fn graph_bucket_for(seq_len: usize, max_seq_len: usize) -> Option<usize> {
     GRAPH_BUCKETS
         .iter()
         .copied()
-        .find(|&b| b >= seq_len && b <= ((max_seq_len + 127) / 128) * 128)
+        .find(|&b| b >= seq_len && b <= max_seq_len.div_ceil(128) * 128)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Scaling {
+    /// Use the checkpoint's calibrated input scales for both solo and packed reads.
+    Checkpoint,
+    /// Compute activation scales per forward pass. With --pack this reproduces v0.1.2 scaling.
+    Dynamic,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -32,6 +41,8 @@ pub struct DecisionResult {
     pub confidence: f32,
     pub prompt_tokens: usize,
     pub latency_ms: f64,
+    #[serde(skip)]
+    pub readout_ms: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +54,7 @@ enum QuantCache {
         m_pad: usize,
         in_dim: usize,
         dynamic_seq: bool,
+        scale_bits: u32,
     },
     Nvfp4 {
         input_ptr: usize,
@@ -50,6 +62,7 @@ enum QuantCache {
         m_pad: usize,
         in_dim: usize,
         dynamic_seq: bool,
+        scale_bits: u32,
     },
 }
 
@@ -95,7 +108,7 @@ struct ScratchBuffers {
 
 impl ScratchBuffers {
     fn alloc(cfg: &ModelConfig, max_seq_len: usize, inv_freq_host: &[f32]) -> Result<Self> {
-        let max_seq_pad = ((max_seq_len + 127) / 128) * 128;
+        let max_seq_pad = max_seq_len.div_ceil(128) * 128;
         let max_in = cfg.intermediate_size.max(cfg.hidden_size);
         let k_blocks_pad = ((max_in / 16) + 3) & !3;
         let max_q_tiles = (max_seq_pad / WMMA_ATTN_BR) + MAX_BATCH_PROMPTS + 1;
@@ -162,10 +175,7 @@ impl ScratchBuffers {
         let k = DeviceBuf::alloc(kv_bytes)?;
         let v = DeviceBuf::alloc(kv_bytes)?;
 
-        let inv_freq_bytes: Vec<u8> = inv_freq_host
-            .iter()
-            .flat_map(|f| f.to_le_bytes())
-            .collect();
+        let inv_freq_bytes: Vec<u8> = inv_freq_host.iter().flat_map(|f| f.to_le_bytes()).collect();
         let inv_freq = DeviceBuf::from_host_bytes(&inv_freq_bytes)?;
 
         let total_bytes = lt_workspace.bytes()
@@ -220,6 +230,9 @@ pub struct DecisionEngine {
     max_seq_len: usize,
     host_embed_staging: Vec<u8>,
     host_last_hidden_bytes: Vec<u8>,
+    scaling: Scaling,
+    pub pack: bool,
+    pub graphs_enabled: bool,
     graph_warmed: HashSet<usize>,
     graph_failed: HashSet<usize>,
     // Declared last so GPU buffers drop before cublasLt/stream/graph handle destruction.
@@ -233,7 +246,7 @@ impl Drop for DecisionEngine {
 }
 
 impl DecisionEngine {
-    pub fn load(model_dir: &Path, max_seq_len: usize) -> Result<Self> {
+    pub fn load(model_dir: &Path, max_seq_len: usize, scaling: Scaling) -> Result<Self> {
         let t0 = Instant::now();
         let cfg = ModelConfig::load(model_dir)?;
         let decision = DecisionConfig::load(model_dir)?;
@@ -265,8 +278,12 @@ impl DecisionEngine {
         let prompt_builder = Arc::new(PromptBuilder::load(model_dir, decision)?);
         let cuda = CudaContext::new()?;
 
-        let weights =
-            ModelWeights::load(model_dir, &cfg, prompt_builder.unique_label_token_ids())?;
+        let weights = ModelWeights::load(
+            model_dir,
+            &cfg,
+            prompt_builder.unique_label_token_ids(),
+            scaling == Scaling::Checkpoint,
+        )?;
         let (inv_freq_host, yarn_mscale) = cfg.compute_yarn_inv_freq();
         let scratch = ScratchBuffers::alloc(&cfg, max_seq_len, &inv_freq_host)?;
         // Guarantee all stream-0 weight & inv_freq H2D transfers complete before ctx->stream executes.
@@ -297,10 +314,102 @@ impl DecisionEngine {
             scratch,
             yarn_mscale,
             max_seq_len,
+            scaling,
+            pack: false,
+            graphs_enabled: true,
             graph_warmed: HashSet::new(),
             graph_failed: HashSet::new(),
             cuda,
         })
+    }
+
+    /// Warm only explicitly selected input lengths before accepting requests.
+    pub fn warmup(&mut self, lengths: &[usize], profile_samples: usize) -> Result<()> {
+        if lengths.is_empty() {
+            return Ok(());
+        }
+        let question = QuestionSpec {
+            kind: QuestionKind::Noul,
+            instructions: "Is this a warmup probe?".into(),
+            options: None,
+            meanings: None,
+            temperature: None,
+        };
+        let mut probe = self
+            .prompt_builder
+            .build_prompt(&Value::Null, &question, None)?;
+        let readout = *probe
+            .token_ids
+            .last()
+            .ok_or_else(|| anyhow::anyhow!("missing readout"))?;
+        for &length in lengths {
+            if length == 0 || length > self.max_seq_len {
+                bail!("warmup length {length} outside configured token budget");
+            }
+            probe.token_ids = vec![crate::prompt::FIRST_REGULAR_TOKEN_ID; length];
+            probe.token_ids[length - 1] = readout;
+            let bucket = graph_bucket_for(length, self.max_seq_len).filter(|_| self.graphs_enabled);
+            let mut reference = None;
+            for pass in 1..=3 {
+                let result = self.run_built_prompt(&probe)?;
+                let score = result.probabilities["true"];
+                let baseline = *reference.get_or_insert(score);
+                if (score - baseline).abs() > 0.001 {
+                    bail!("graph warmup score changed at length {length}: {baseline} -> {score}");
+                }
+                let captured = bucket.is_some_and(|b| self.cuda.graph_has(b));
+                tracing::info!(
+                    length,
+                    ?bucket,
+                    pass,
+                    captured,
+                    score,
+                    ms = result.latency_ms,
+                    "warmup"
+                );
+            }
+            if profile_samples > 0 {
+                if bucket.is_some_and(|b| !self.cuda.graph_has(b)) {
+                    bail!("graph capture failed for profile length {length}");
+                }
+                let mut eager = Vec::new();
+                let mut replay = Vec::new();
+                let baseline = reference.unwrap();
+                for iteration in 0..profile_samples {
+                    for phase in 0..2 {
+                        let graph = (iteration + phase) % 2 == 0;
+                        let previous = std::mem::replace(&mut self.graphs_enabled, graph);
+                        let result = self.run_built_prompt(&probe);
+                        self.graphs_enabled = previous;
+                        let result = result?;
+                        let score = result.probabilities["true"];
+                        if (score - baseline).abs() > 0.001 {
+                            bail!("eager/replay drift at {length}: {score} versus {baseline}");
+                        }
+                        if graph {
+                            replay.push(result.latency_ms)
+                        } else {
+                            eager.push(result.latency_ms)
+                        }
+                    }
+                }
+                eager.sort_by(f64::total_cmp);
+                replay.sort_by(f64::total_cmp);
+                let median = |v: &[f64]| (v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2.0;
+                let (free, total) = CudaContext::mem_info()?;
+                println!(
+                    "{}",
+                    serde_json::json!({"length":length, "bucket":bucket,"samples":profile_samples,
+                    "eager_p50_ms":median(&eager),"graph_p50_ms":bucket.map(|_|median(&replay)),
+                    "device_free_mib":free>>20,"device_total_mib":total>>20,"score":baseline})
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn scaling(&self) -> Scaling {
+        self.scaling
     }
 
     pub fn prompt_builder(&self) -> Arc<PromptBuilder> {
@@ -376,7 +485,7 @@ impl DecisionEngine {
             None,
             &self.weights.layers[0].input_layernorm,
             &self.scratch.norm,
-            Some(&self.scratch.d_absmax_bits),
+            (self.scaling != Scaling::Checkpoint).then_some(&self.scratch.d_absmax_bits),
             d_seq_len,
             grid_rows,
             hidden,
@@ -505,7 +614,7 @@ impl DecisionEngine {
                 Some(&self.scratch.norm),
                 &layer.post_attention_layernorm,
                 &self.scratch.norm,
-                Some(&self.scratch.d_absmax_bits),
+                (self.scaling != Scaling::Checkpoint).then_some(&self.scratch.d_absmax_bits),
                 d_seq_len,
                 grid_rows,
                 hidden,
@@ -530,7 +639,8 @@ impl DecisionEngine {
                     self.cuda.swiglu_interleaved_absmax_bf16(
                         &self.scratch.wide_gu,
                         &self.scratch.wide_act,
-                        Some(&self.scratch.d_absmax_bits),
+                        (self.scaling != Scaling::Checkpoint)
+                            .then_some(&self.scratch.d_absmax_bits),
                         d_seq_len,
                         grid_rows,
                         inter,
@@ -595,7 +705,7 @@ impl DecisionEngine {
                     Some(&self.scratch.norm),
                     &self.weights.layers[layer_idx + 1].input_layernorm,
                     &self.scratch.norm,
-                    Some(&self.scratch.d_absmax_bits),
+                    (self.scaling != Scaling::Checkpoint).then_some(&self.scratch.d_absmax_bits),
                     d_seq_len,
                     grid_rows,
                     hidden,
@@ -624,6 +734,7 @@ impl DecisionEngine {
         row_index: usize,
         latency_ms: f64,
     ) -> Result<DecisionResult> {
+        let start = Instant::now();
         let hidden = self.cfg.hidden_size;
         let offset = row_index * hidden * 2;
         self.scratch
@@ -631,7 +742,7 @@ impl DecisionEngine {
             .copy_slice_to_host(offset, &mut self.host_last_hidden_bytes)?;
 
         let mut hidden_f32 = Vec::with_capacity(hidden);
-        for chunk in self.host_last_hidden_bytes.chunks_exact(2) {
+        for chunk in self.host_last_hidden_bytes.as_chunks::<2>().0 {
             let v = bf16::from_bits(u16::from_le_bytes([chunk[0], chunk[1]])).to_f32();
             if !v.is_finite() {
                 bail!("Non-finite hidden activation encountered at readout token");
@@ -688,12 +799,14 @@ impl DecisionEngine {
             }
         }
 
+        let readout_ms = start.elapsed().as_secs_f64() * 1000.0;
         Ok(DecisionResult {
             choice: best_label,
             probabilities,
             confidence: best_prob,
             prompt_tokens: built.token_ids.len(),
-            latency_ms,
+            latency_ms: latency_ms + readout_ms,
+            readout_ms,
         })
     }
 
@@ -718,7 +831,9 @@ impl DecisionEngine {
         self.cuda
             .memcpy_h2d_async(&self.scratch.x, &self.host_embed_staging)?;
 
-        if let Some(bucket) = graph_bucket_for(seq_len, self.max_seq_len) {
+        if let Some(bucket) =
+            graph_bucket_for(seq_len, self.max_seq_len).filter(|_| self.graphs_enabled)
+        {
             let seq_i32 = i32::try_from(seq_len)?;
             self.cuda
                 .memcpy_h2d_async(&self.scratch.d_seq_len, &seq_i32.to_le_bytes())?;
@@ -731,7 +846,7 @@ impl DecisionEngine {
             self.cuda
                 .memcpy_h2d_async(&self.scratch.d_seq_offsets, &offsets)?;
 
-            let num_q_tiles = (bucket + WMMA_ATTN_BR - 1) / WMMA_ATTN_BR;
+            let num_q_tiles = bucket.div_ceil(WMMA_ATTN_BR);
 
             if self.cuda.graph_has(bucket) {
                 self.cuda.graph_launch(bucket)?;
@@ -796,8 +911,8 @@ impl DecisionEngine {
                 self.graph_warmed.insert(bucket);
             }
         } else {
-            // Long sequence (>2048): run eager path with exact seq_len
-            let num_q_tiles = (seq_len + WMMA_ATTN_BR - 1) / WMMA_ATTN_BR;
+            // No matching bucket: run eager path with exact seq_len
+            let num_q_tiles = seq_len.div_ceil(WMMA_ATTN_BR);
             self.dispatch_transformer_layers(
                 seq_len,
                 seq_len,
@@ -816,9 +931,12 @@ impl DecisionEngine {
         self.decode_readout_row(built, seq_len - 1, latency_ms)
     }
 
-    /// Packed variable-length batched inference: executes up to `MAX_BATCH_PROMPTS` independent
-    /// prompts in a SINGLE GPU forward pass with strict per-sequence attention isolation.
-    pub fn run_built_prompts_batch(&mut self, prompts: &[&BuiltPrompt]) -> Result<Vec<DecisionResult>> {
+    /// Independent forward passes by default. Packing changes matrix shapes and can
+    /// change probabilities near a threshold even with fixed activation scales.
+    pub fn run_built_prompts_batch(
+        &mut self,
+        prompts: &[&BuiltPrompt],
+    ) -> Result<Vec<DecisionResult>> {
         if prompts.is_empty() {
             return Ok(Vec::new());
         }
@@ -852,6 +970,10 @@ impl DecisionEngine {
             );
         }
 
+        if !self.pack {
+            return prompts.iter().map(|p| self.run_built_prompt(p)).collect();
+        }
+
         // Pack token IDs, cumulative offsets, local RoPE positions, and WMMA Q-tile map
         let mut packed_ids = Vec::with_capacity(total_tokens);
         let mut seq_offsets: Vec<i32> = Vec::with_capacity(prompts.len() + 1);
@@ -866,7 +988,7 @@ impl DecisionEngine {
             for pos in 0..len {
                 pos_ids.push(i32::try_from(pos)?);
             }
-            let n_tiles = (len + WMMA_ATTN_BR - 1) / WMMA_ATTN_BR;
+            let n_tiles = len.div_ceil(WMMA_ATTN_BR);
             for t in 0..n_tiles {
                 tile_seq_idx.push(i32::try_from(b)?);
                 tile_q_offset.push(i32::try_from(t * WMMA_ATTN_BR)?);
@@ -951,6 +1073,7 @@ fn project_linear(
     let dynamic_seq = d_seq_len.is_some();
     match weight {
         LinearWeight::Fp8 {
+            input_scale,
             weight: w_fp8,
             weight_scale,
             out_dim,
@@ -958,13 +1081,14 @@ fn project_linear(
         } => {
             // Align FP8 m_pad to 128 (matching NVFP4 & ScratchBuffers::max_seq_pad) so
             // varlen packed batches reuse autotuned cuBLASLt heuristics with minimal cache misses.
-            let m_pad = force_m_pad.unwrap_or_else(|| ((seq_len + 127) / 128) * 128);
+            let m_pad = force_m_pad.unwrap_or_else(|| seq_len.div_ceil(128) * 128);
             let want = QuantCache::Fp8 {
                 input_ptr,
                 seq_len,
                 m_pad,
                 in_dim: *in_dim,
                 dynamic_seq,
+                scale_bits: input_scale.unwrap_or(0.0).to_bits(),
             };
             if *qcache != want {
                 cuda.quant_bf16_to_fp8(
@@ -977,6 +1101,7 @@ fn project_linear(
                     m_pad,
                     *in_dim,
                     skip_absmax,
+                    input_scale.unwrap_or(0.0),
                 )?;
                 *qcache = want;
             }
@@ -993,19 +1118,21 @@ fn project_linear(
             )
         }
         LinearWeight::Nvfp4 {
+            input_scale,
             weight: w_fp4,
             weight_scale_sw,
             weight_scale_2,
             out_dim,
             in_dim,
         } => {
-            let m_pad = force_m_pad.unwrap_or_else(|| ((seq_len + 127) / 128) * 128);
+            let m_pad = force_m_pad.unwrap_or_else(|| seq_len.div_ceil(128) * 128);
             let want = QuantCache::Nvfp4 {
                 input_ptr,
                 seq_len,
                 m_pad,
                 in_dim: *in_dim,
                 dynamic_seq,
+                scale_bits: input_scale.unwrap_or(0.0).to_bits(),
             };
             if *qcache != want {
                 cuda.quant_bf16_to_nvfp4(
@@ -1019,6 +1146,7 @@ fn project_linear(
                     m_pad,
                     *in_dim,
                     skip_absmax,
+                    input_scale.unwrap_or(0.0),
                 )?;
                 *qcache = want;
             }
@@ -1036,6 +1164,23 @@ fn project_linear(
                 *in_dim,
                 &scratch.lt_workspace,
             )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn graph_buckets_cover_full_chunks_and_respect_scratch() {
+        assert_eq!(graph_bucket_for(2048, 8192), Some(2048));
+        assert_eq!(graph_bucket_for(2252, 4096), Some(2304));
+        assert_eq!(graph_bucket_for(2049, 2049), Some(2176));
+        assert_eq!(graph_bucket_for(2177, 2176), None);
+        assert_eq!(graph_bucket_for(2305, 4096), None);
+        let cuda = include_str!("../cuda/kernels.cu");
+        for b in GRAPH_BUCKETS {
+            assert!(cuda.contains(&format!("m == {b}")));
         }
     }
 }
