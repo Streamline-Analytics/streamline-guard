@@ -40,6 +40,7 @@ jobs:
         run: |
           python3 -m compileall -q .github/scripts integrations bench
           python3 -m unittest discover -s bench
+          python3 -m unittest discover -s integrations
           node --check src/dashboard.js
 
   cuda-build:

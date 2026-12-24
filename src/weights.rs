@@ -45,7 +45,7 @@ impl LinearWeight {
 
 /// Swizzle logical `[rows, k_blocks]` row-major `UE4M3` scale factors into NVIDIA Blackwell's
 /// `128x4` tile layout expected by `CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3`.
-pub fn swizzle_nvfp4_scales(raw: &[u8], rows: usize, k_blocks: usize) -> Result<Vec<u8>> {
+fn append_nvfp4_scales(out: &mut Vec<u8>, raw: &[u8], rows: usize, k_blocks: usize) -> Result<()> {
     if rows == 0 || k_blocks == 0 || !rows.is_multiple_of(128) || !k_blocks.is_multiple_of(4) {
         bail!(
             "NVFP4 swizzle requires non-zero rows ({}) % 128 == 0 and k_blocks ({}) % 4 == 0",
@@ -59,23 +59,28 @@ pub fn swizzle_nvfp4_scales(raw: &[u8], rows: usize, k_blocks: usize) -> Result<
     if raw.len() != expected {
         bail!("NVFP4 scale length {} != expected {}", raw.len(), expected);
     }
-    let mut out = vec![0u8; expected];
-    let tiles_per_row = k_blocks / 4;
-    for r in 0..rows {
-        let r_tile = r >> 7;
-        let r_in = r & 127;
-        let grp = r_in & 31;
-        let sub = r_in >> 5;
-        let row_base = r * k_blocks;
-        for c in 0..k_blocks {
-            let c_tile = c >> 2;
-            let c_in = c & 3;
-            let tile_idx = r_tile * tiles_per_row + c_tile;
-            let dst = tile_idx * 512 + grp * 16 + sub * 4 + c_in;
-            out[dst] = raw[row_base + c];
+    // Each input projection spans whole 128-row tiles. Write directly to
+    // the next part of the fused buffer, four adjacent scale bytes at a time.
+    let start = out.len();
+    out.try_reserve(expected).context("reserve NVFP4 scales")?;
+    out.resize(start + expected, 0);
+    let width = k_blocks / 4;
+    let source = raw.as_chunks::<4>().0;
+    let target = out[start..].as_chunks_mut::<4>().0;
+    for (src, dst) in source
+        .chunks_exact(128 * width)
+        .zip(target.chunks_exact_mut(128 * width))
+    {
+        for (column, tile) in dst.as_chunks_mut::<128>().0.iter_mut().enumerate() {
+            for (group, four) in tile.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                for (sub, word) in four.iter_mut().enumerate() {
+                    let row = group + sub * 32;
+                    *word = src[row * width + column];
+                }
+            }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 pub enum QkvWeights {
@@ -150,6 +155,11 @@ pub struct ModelWeights {
 }
 
 impl ModelWeights {
+    #[cfg(all(test, not(feature = "cpu_stub")))]
+    pub(crate) fn checkpoint(&self) -> Result<SafeTensors<'_>> {
+        Ok(SafeTensors::deserialize(&self.mmap)?)
+    }
+
     pub fn load(
         model_dir: &Path,
         cfg: &ModelConfig,
@@ -243,8 +253,10 @@ impl ModelWeights {
         // 4. Upload all 34 transformer layers (native FP8 + pre-swizzled Blackwell NVFP4, fused QKV & Gate+Up)
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
-        let mut fp8_count = 0usize;
-        let mut nvfp4_count = 0usize;
+        let mut uploads = ProjectionUploads {
+            checkpoint_scaling,
+            ..Default::default()
+        };
         let mut fused_qkv_layers = 0usize;
         let mut fused_mlp_layers = 0usize;
         let mut vram_bytes = final_norm.bytes();
@@ -265,41 +277,15 @@ impl ModelWeights {
                     (&v_pref, kv_dim),
                 ],
                 cfg.hidden_size,
-                &mut fp8_count,
-                &mut nvfp4_count,
-                checkpoint_scaling,
+                &mut uploads,
             )? {
                 fused_qkv_layers += 1;
                 QkvWeights::Fused(fused)
             } else {
                 QkvWeights::Split {
-                    q: upload_linear(
-                        &st,
-                        &q_pref,
-                        cfg.hidden_size,
-                        cfg.hidden_size,
-                        &mut fp8_count,
-                        &mut nvfp4_count,
-                        checkpoint_scaling,
-                    )?,
-                    k: upload_linear(
-                        &st,
-                        &k_pref,
-                        kv_dim,
-                        cfg.hidden_size,
-                        &mut fp8_count,
-                        &mut nvfp4_count,
-                        checkpoint_scaling,
-                    )?,
-                    v: upload_linear(
-                        &st,
-                        &v_pref,
-                        kv_dim,
-                        cfg.hidden_size,
-                        &mut fp8_count,
-                        &mut nvfp4_count,
-                        checkpoint_scaling,
-                    )?,
+                    q: upload_linear(&st, &q_pref, cfg.hidden_size, cfg.hidden_size, &mut uploads)?,
+                    k: upload_linear(&st, &k_pref, kv_dim, cfg.hidden_size, &mut uploads)?,
+                    v: upload_linear(&st, &v_pref, kv_dim, cfg.hidden_size, &mut uploads)?,
                 }
             };
 
@@ -308,9 +294,7 @@ impl ModelWeights {
                 &format!("{p}.self_attn.o_proj"),
                 cfg.hidden_size,
                 cfg.hidden_size,
-                &mut fp8_count,
-                &mut nvfp4_count,
-                checkpoint_scaling,
+                &mut uploads,
             )?;
             let post_attention_layernorm = upload_bf16_1d(
                 &st,
@@ -327,9 +311,7 @@ impl ModelWeights {
                     (&u_pref, cfg.intermediate_size),
                 ],
                 cfg.hidden_size,
-                &mut fp8_count,
-                &mut nvfp4_count,
-                checkpoint_scaling,
+                &mut uploads,
             )? {
                 fused_mlp_layers += 1;
                 GateUpWeights::Fused(fused)
@@ -340,18 +322,14 @@ impl ModelWeights {
                         &g_pref,
                         cfg.intermediate_size,
                         cfg.hidden_size,
-                        &mut fp8_count,
-                        &mut nvfp4_count,
-                        checkpoint_scaling,
+                        &mut uploads,
                     )?,
                     up: upload_linear(
                         &st,
                         &u_pref,
                         cfg.intermediate_size,
                         cfg.hidden_size,
-                        &mut fp8_count,
-                        &mut nvfp4_count,
-                        checkpoint_scaling,
+                        &mut uploads,
                     )?,
                 }
             };
@@ -361,9 +339,7 @@ impl ModelWeights {
                 &format!("{p}.mlp.down_proj"),
                 cfg.hidden_size,
                 cfg.intermediate_size,
-                &mut fp8_count,
-                &mut nvfp4_count,
-                checkpoint_scaling,
+                &mut uploads,
             )?;
 
             let layer = TransformerLayerWeights {
@@ -387,8 +363,8 @@ impl ModelWeights {
             layers,
             final_norm,
             vram_bytes,
-            fp8_count,
-            nvfp4_count,
+            fp8_count: uploads.fp8_count,
+            nvfp4_count: uploads.nvfp4_count,
             fused_qkv_layers,
             fused_mlp_layers,
         })
@@ -467,6 +443,33 @@ fn read_scalar_f32(st: &SafeTensors<'_>, name: &str) -> Result<f32> {
     Ok(val)
 }
 
+/// Only lives during model load. Reuse one ordinary host allocation for all
+/// projections, including one-part matrices. Copying directly from a file
+/// mapping into CUDA can be much slower on GB10. The synchronous upload stages
+/// the bytes before we reuse the buffer.
+#[derive(Default)]
+struct ProjectionUploads {
+    checkpoint_scaling: bool,
+    fp8_count: usize,
+    nvfp4_count: usize,
+    weights: Vec<u8>,
+    scales: Vec<u8>,
+}
+
+impl ProjectionUploads {
+    fn start_matrix(&mut self, rows: usize, bytes_per_row: usize) -> Result<()> {
+        let size = rows
+            .checked_mul(bytes_per_row)
+            .context("projection size overflow")?;
+        self.weights.clear();
+        self.scales.clear();
+        self.weights
+            .try_reserve_exact(size)
+            .context("reserve projection staging")?;
+        Ok(())
+    }
+}
+
 /// Fuse multiple row-aligned linear projections (e.g. Q+K+V or Gate+Up) into a single
 /// bit-exact `LinearWeight` when all components share the exact same dtype and global scale.
 /// Returns `Ok(None)` if scales or dtypes differ so the caller falls back to split GEMMs.
@@ -474,14 +477,12 @@ fn try_upload_fused_linear(
     st: &SafeTensors<'_>,
     parts: &[(&str, usize)],
     in_dim: usize,
-    fp8_count: &mut usize,
-    nvfp4_count: &mut usize,
-    checkpoint_scaling: bool,
+    uploads: &mut ProjectionUploads,
 ) -> Result<Option<LinearWeight>> {
     if parts.is_empty() {
         return Ok(None);
     }
-    let input_scale = if checkpoint_scaling {
+    let input_scale = if uploads.checkpoint_scaling {
         let first = read_scalar_f32(st, &format!("{}.input_scale", parts[0].0))?;
         for &(prefix, _) in &parts[1..] {
             if read_scalar_f32(st, &format!("{prefix}.input_scale"))? != first {
@@ -496,7 +497,10 @@ fn try_upload_fused_linear(
         .tensor(&format!("{}.weight", parts[0].0))
         .with_context(|| format!("Missing {}.weight", parts[0].0))?;
     let dtype = first_w.dtype();
-    let total_out: usize = parts.iter().map(|(_, d)| *d).sum();
+    let total_out = parts
+        .iter()
+        .try_fold(0usize, |total, (_, rows)| total.checked_add(*rows))
+        .context("projection row count overflow")?;
 
     match dtype {
         Dtype::F8_E4M3 => {
@@ -508,11 +512,7 @@ fn try_upload_fused_linear(
                 return Ok(None);
             }
             let base_scale = read_scalar_f32(st, &format!("{}.weight_scale", parts[0].0))?;
-            let mut fused_bytes = Vec::with_capacity(
-                total_out
-                    .checked_mul(in_dim)
-                    .ok_or_else(|| anyhow::anyhow!("fused FP8 size overflow"))?,
-            );
+            uploads.start_matrix(total_out, in_dim)?;
             for &(prefix, out_dim) in parts {
                 let w_name = format!("{prefix}.weight");
                 let w = st
@@ -533,11 +533,11 @@ fn try_upload_fused_linear(
                 if s.to_bits() != base_scale.to_bits() {
                     return Ok(None);
                 }
-                fused_bytes.extend_from_slice(w.data());
+                uploads.weights.extend_from_slice(w.data());
             }
-            let weight = DeviceBuf::from_host_bytes(&fused_bytes)?;
+            let weight = DeviceBuf::from_host_bytes(&uploads.weights)?;
             let weight_scale = DeviceBuf::from_host_bytes(&base_scale.to_le_bytes())?;
-            *fp8_count += parts.len();
+            uploads.fp8_count += parts.len();
             Ok(Some(LinearWeight::Fp8 {
                 input_scale,
                 weight,
@@ -556,16 +556,7 @@ fn try_upload_fused_linear(
             }
             let k_blocks = in_dim / 16;
             let base_scale_2 = read_scalar_f32(st, &format!("{}.weight_scale_2", parts[0].0))?;
-            let mut fused_w = Vec::with_capacity(
-                total_out
-                    .checked_mul(in_dim / 2)
-                    .ok_or_else(|| anyhow::anyhow!("fused NVFP4 weight overflow"))?,
-            );
-            let mut fused_raw_scales = Vec::with_capacity(
-                total_out
-                    .checked_mul(k_blocks)
-                    .ok_or_else(|| anyhow::anyhow!("fused NVFP4 scale overflow"))?,
-            );
+            uploads.start_matrix(total_out, in_dim / 2)?;
             for &(prefix, out_dim) in parts {
                 if out_dim < 128 || out_dim % 128 != 0 {
                     return Ok(None);
@@ -607,13 +598,12 @@ fn try_upload_fused_linear(
                 if s2.to_bits() != base_scale_2.to_bits() {
                     return Ok(None);
                 }
-                fused_w.extend_from_slice(w.data());
-                fused_raw_scales.extend_from_slice(ws.data());
+                uploads.weights.extend_from_slice(w.data());
+                append_nvfp4_scales(&mut uploads.scales, ws.data(), out_dim, k_blocks)?;
             }
-            let swizzled = swizzle_nvfp4_scales(&fused_raw_scales, total_out, k_blocks)?;
-            let weight = DeviceBuf::from_host_bytes(&fused_w)?;
-            let weight_scale_sw = DeviceBuf::from_host_bytes(&swizzled)?;
-            *nvfp4_count += parts.len();
+            let weight = DeviceBuf::from_host_bytes(&uploads.weights)?;
+            let weight_scale_sw = DeviceBuf::from_host_bytes(&uploads.scales)?;
+            uploads.nvfp4_count += parts.len();
             Ok(Some(LinearWeight::Nvfp4 {
                 input_scale,
                 weight,
@@ -632,108 +622,13 @@ fn upload_linear(
     prefix: &str,
     out_dim: usize,
     in_dim: usize,
-    fp8_count: &mut usize,
-    nvfp4_count: &mut usize,
-    checkpoint_scaling: bool,
+    uploads: &mut ProjectionUploads,
 ) -> Result<LinearWeight> {
-    let input_scale = if checkpoint_scaling {
-        Some(read_scalar_f32(st, &format!("{prefix}.input_scale"))?)
-    } else {
-        None
-    };
-    let w_name = format!("{prefix}.weight");
-    let w = st
-        .tensor(&w_name)
-        .with_context(|| format!("Missing {w_name}"))?;
-
-    match w.dtype() {
-        Dtype::F8_E4M3 => {
-            if out_dim == 0
-                || !out_dim.is_multiple_of(8)
-                || in_dim == 0
-                || !in_dim.is_multiple_of(16)
-            {
-                bail!(
-                    "FP8 layer {w_name} requires out_dim ({}) % 8 == 0 and in_dim ({}) % 16 == 0",
-                    out_dim,
-                    in_dim
-                );
-            }
-            if w.shape() != [out_dim, in_dim] {
-                bail!(
-                    "Unexpected FP8 shape for {w_name}: {:?} != [{}, {}]",
-                    w.shape(),
-                    out_dim,
-                    in_dim
-                );
-            }
-            let ws_val = read_scalar_f32(st, &format!("{prefix}.weight_scale"))?;
-            let weight = DeviceBuf::from_host_bytes(w.data())?;
-            let weight_scale = DeviceBuf::from_host_bytes(&ws_val.to_le_bytes())?;
-            *fp8_count += 1;
-            Ok(LinearWeight::Fp8 {
-                input_scale,
-                weight,
-                weight_scale,
-                out_dim,
-                in_dim,
-            })
-        }
-        Dtype::U8 => {
-            if out_dim < 128
-                || !out_dim.is_multiple_of(128)
-                || in_dim < 64
-                || !in_dim.is_multiple_of(64)
-            {
-                bail!(
-                    "NVFP4 layer {w_name} requires out_dim ({}) % 128 == 0 and in_dim ({}) % 64 == 0",
-                    out_dim,
-                    in_dim
-                );
-            }
-            if w.shape() != [out_dim, in_dim / 2] {
-                bail!(
-                    "Unexpected NVFP4 weight shape for {w_name}: {:?} != [{}, {}]",
-                    w.shape(),
-                    out_dim,
-                    in_dim / 2
-                );
-            }
-            let ws_name = format!("{prefix}.weight_scale");
-            let ws = st
-                .tensor(&ws_name)
-                .with_context(|| format!("Missing {ws_name}"))?;
-            let k_blocks = in_dim / 16;
-            if ws.dtype() != Dtype::F8_E4M3 || ws.shape() != [out_dim, k_blocks] {
-                bail!(
-                    "Unexpected NVFP4 scale {ws_name}: {:?} {:?} != F8_E4M3 [{}, {}]",
-                    ws.dtype(),
-                    ws.shape(),
-                    out_dim,
-                    k_blocks
-                );
-            }
-            if let Some(bad) = ws.data().iter().copied().find(|&b| b >= 0x7F) {
-                bail!(
-                    "Invalid NVFP4 UE4M3 scale byte 0x{bad:02X} in {ws_name} (expected unsigned non-NaN 0x00..=0x7E)"
-                );
-            }
-            let weight_scale_2 = read_scalar_f32(st, &format!("{prefix}.weight_scale_2"))?;
-            let swizzled = swizzle_nvfp4_scales(ws.data(), out_dim, k_blocks)?;
-            let weight = DeviceBuf::from_host_bytes(w.data())?;
-            let weight_scale_sw = DeviceBuf::from_host_bytes(&swizzled)?;
-            *nvfp4_count += 1;
-            Ok(LinearWeight::Nvfp4 {
-                input_scale,
-                weight,
-                weight_scale_sw,
-                weight_scale_2,
-                out_dim,
-                in_dim,
-            })
-        }
-        other => bail!("Unsupported linear weight dtype {:?} for {}", other, w_name),
-    }
+    try_upload_fused_linear(st, &[(prefix, out_dim)], in_dim, uploads)?.with_context(|| {
+        format!(
+            "unsupported projection format or dimensions at {prefix}.weight [{out_dim}, {in_dim}]"
+        )
+    })
 }
 
 #[cfg(test)]
@@ -741,19 +636,75 @@ mod tests {
     use super::*;
 
     #[test]
-    fn swizzle_nvfp4_scales_is_bijection() {
+    fn scales_match_independent_byte_offsets_for_every_tile() {
         let rows = 256;
-        let kb = 8;
-        let mut raw = vec![0u8; rows * kb];
-        for (i, b) in raw.iter_mut().enumerate() {
-            *b = (i % 251) as u8;
+        for kb in [4, 8, 256, 896] {
+            let raw: Vec<_> = (0..rows * kb).map(|i| (i % 251) as u8).collect();
+            let mut out = Vec::new();
+            append_nvfp4_scales(&mut out, &raw, rows, kb).unwrap();
+            assert_eq!(out.len(), raw.len());
+            for r in 0..rows {
+                for c in 0..kb {
+                    let tile = (r / 128) * (kb / 4) + c / 4;
+                    let dst = tile * 512 + (r % 32) * 16 + ((r % 128) / 32) * 4 + c % 4;
+                    assert_eq!(out[dst], raw[r * kb + c]);
+                }
+            }
         }
-        let sw = swizzle_nvfp4_scales(&raw, rows, kb).expect("swizzle");
-        assert_eq!(sw.len(), raw.len());
-        // Sum of bytes must match identically (bijective permutation)
-        let s1: usize = raw.iter().map(|&b| b as usize).sum();
-        let s2: usize = sw.iter().map(|&b| b as usize).sum();
-        assert_eq!(s1, s2);
+    }
+
+    #[test]
+    fn matrix_staging_is_reusable_after_partial_fusion() {
+        let mut uploads = ProjectionUploads::default();
+        uploads.start_matrix(128, 64).unwrap();
+        uploads.weights.extend_from_slice(&[1; 64]);
+        let capacity = uploads.weights.capacity();
+        append_nvfp4_scales(&mut uploads.scales, &[2; 512], 128, 4).unwrap();
+        uploads.start_matrix(8, 16).unwrap();
+        assert!(uploads.scales.is_empty() && uploads.weights.is_empty());
+        assert_eq!(uploads.weights.capacity(), capacity);
+        assert!(uploads.start_matrix(usize::MAX, 2).is_err());
+        for (rows, blocks) in [(0, 4), (128, 1), (120, 4), (128, 8), (128, usize::MAX - 3)] {
+            assert!(append_nvfp4_scales(&mut uploads.scales, &[0; 512], rows, blocks).is_err());
+            assert!(uploads.scales.is_empty());
+        }
+    }
+
+    #[test]
+    fn incompatible_fusion_and_invalid_scales_stop_before_cuda_upload() -> Result<()> {
+        use safetensors::tensor::{serialize, TensorView};
+        let one = 1.0_f32.to_le_bytes();
+        let two = 2.0_f32.to_le_bytes();
+        let scalar = TensorView::new(Dtype::F32, vec![], &one)?;
+        let fp8 = TensorView::new(Dtype::F8_E4M3, vec![8, 16], &[1; 128])?;
+        let data = serialize(
+            [
+                ("a.weight", fp8.clone()),
+                ("a.weight_scale", scalar.clone()),
+                ("b.weight", fp8),
+                ("b.weight_scale", TensorView::new(Dtype::F32, vec![], &two)?),
+                (
+                    "c.weight",
+                    TensorView::new(Dtype::U8, vec![128, 32], &[0; 4096])?,
+                ),
+                (
+                    "c.weight_scale",
+                    TensorView::new(Dtype::F8_E4M3, vec![128, 4], &[0x7f; 512])?,
+                ),
+                ("c.weight_scale_2", scalar),
+            ],
+            &None,
+        )?;
+        let st = SafeTensors::deserialize(&data)?;
+        let mut u = ProjectionUploads::default();
+        assert!(try_upload_fused_linear(&st, &[("a", 8), ("b", 8)], 16, &mut u)?.is_none());
+        let error = upload_linear(&st, "c", 128, 64, &mut u)
+            .err()
+            .expect("NaN scale");
+        assert!(error.to_string().contains("Invalid NVFP4 UE4M3 scale byte"));
+        assert!(u.weights.is_empty() && u.scales.is_empty());
+        assert_eq!((u.fp8_count, u.nvfp4_count), (0, 0));
+        Ok(())
     }
 
     #[test]
@@ -764,9 +715,11 @@ mod tests {
         let mut combined_raw = Vec::with_capacity(a.len() + b.len());
         combined_raw.extend_from_slice(&a);
         combined_raw.extend_from_slice(&b);
-        let sw_combined = swizzle_nvfp4_scales(&combined_raw, 384, kb).unwrap();
-        let mut sw_concat = swizzle_nvfp4_scales(&a, 128, kb).unwrap();
-        sw_concat.extend_from_slice(&swizzle_nvfp4_scales(&b, 256, kb).unwrap());
+        let mut sw_combined = Vec::new();
+        append_nvfp4_scales(&mut sw_combined, &combined_raw, 384, kb).unwrap();
+        let mut sw_concat = Vec::new();
+        append_nvfp4_scales(&mut sw_concat, &a, 128, kb).unwrap();
+        append_nvfp4_scales(&mut sw_concat, &b, 256, kb).unwrap();
         assert_eq!(sw_combined, sw_concat);
     }
 }

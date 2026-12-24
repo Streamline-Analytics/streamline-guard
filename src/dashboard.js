@@ -171,6 +171,12 @@
       const left = el("div", "ev-left");
       left.appendChild(el("span", "badge b-" + verdict, verdict));
       left.appendChild(el("span", "score", "score=" + Number(ev.score || 0).toFixed(4)));
+      if (ev.injection_review && Number.isFinite(ev.injection_review.score)) {
+        left.appendChild(el("span", "score", "review=" + ev.injection_review.score.toFixed(4)));
+        if (ev.injection_review.wolf && Number.isFinite(ev.injection_review.wolf.score)) {
+          left.appendChild(el("span", "score", "wolf=" + ev.injection_review.wolf.score.toFixed(4)));
+        }
+      }
       left.appendChild(el("span", "pill", ev.mode || "unknown"));
       if (ev.category) {
         left.appendChild(el("span", "pill cat", ev.category));

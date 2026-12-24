@@ -17,7 +17,7 @@ jobs:
     # A tag can run this job once a runner and its model directory are configured.
     if: github.event_name == 'workflow_dispatch' || vars.STREAMLINE_GUARD_MODEL_DIR != ''
     runs-on: [self-hosted, linux, blackwell]
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       STREAMLINE_GUARD_CUDA_ARCH: ${{ vars.STREAMLINE_GUARD_CUDA_ARCH || 'sm_121a' }}
       STREAMLINE_GUARD_MODEL_DIR: ${{ vars.STREAMLINE_GUARD_MODEL_DIR }}
@@ -30,20 +30,104 @@ jobs:
           persist-credentials: false
       - name: Build and validate on the release GPU
         run: |
+          # The self-tests exercise different caps and the profiler measures cold starts.
+          unset STREAMLINE_GUARD_WARMUP
           nvidia-smi
           cargo build --release --locked
+          cargo test --release --locked upload_scope_drains_on_error -- --ignored --nocapture
+          cargo test --release --locked checkpoint_projection_products -- --ignored --nocapture
+          for check in attention_check gemm_check quant_check review_check; do
+            nvcc -arch="$STREAMLINE_GUARD_CUDA_ARCH" -O3 -std=c++17 -lineinfo \
+              "bench/$check.cu" -lcublasLt -lcublas -o "$RUNNER_TEMP/$check"
+            "$RUNNER_TEMP/$check"
+          done
           for mode in dynamic checkpoint; do
             ./target/release/streamline-guard --scaling "$mode" self-test
           done
-          ./target/release/streamline-guard --pack --max-seq-len 1024 self-test
-          ./target/release/streamline-guard --pack self-test
+          ./target/release/streamline-guard --attention wmma self-test
+          ./target/release/streamline-guard --pack --max-seq-len 1024 self-test --max-delta 0
+          ./target/release/streamline-guard --pack self-test --max-delta 0
+          ./target/release/streamline-guard --pack=short self-test --max-delta 0
           STREAMLINE_GUARD_PROFILE=1 ./target/release/streamline-guard profile
+      - name: Validate optional local injection reviewer
+        if: vars.STREAMLINE_GUARD_TEST_REVIEW_DIR != ''
+        env:
+          STREAMLINE_GUARD_TEST_REVIEW_DIR: ${{ vars.STREAMLINE_GUARD_TEST_REVIEW_DIR }}
+          STREAMLINE_GUARD_TEST_REVIEW_INPUTS: ${{ vars.STREAMLINE_GUARD_TEST_REVIEW_INPUTS }}
+          STREAMLINE_GUARD_TEST_WOLF_DIR: ${{ vars.STREAMLINE_GUARD_TEST_WOLF_DIR }}
+          STREAMLINE_GUARD_TEST_WOLF_INPUTS: ${{ vars.STREAMLINE_GUARD_TEST_WOLF_INPUTS }}
+        run: |
+          args=()
+          if [ -n "$STREAMLINE_GUARD_TEST_WOLF_DIR" ]; then
+            args+=(--wolf-dir "$STREAMLINE_GUARD_TEST_WOLF_DIR")
+            if [ -n "$STREAMLINE_GUARD_TEST_WOLF_INPUTS" ]; then
+              cargo test --release --locked wolf_scores_match_reference -- --ignored --nocapture
+            fi
+          else
+            unset STREAMLINE_GUARD_TEST_WOLF_DIR
+          fi
+          cargo test --release --locked review_checkpoint_layout_and_tokenization -- --ignored --nocapture
+          if [ -n "$STREAMLINE_GUARD_TEST_REVIEW_INPUTS" ]; then
+            cargo test --release --locked review_scores_match_reference -- --ignored --nocapture
+          fi
+          python3 bench/check_review.py --binary ./target/release/streamline-guard \
+            --model-dir "$STREAMLINE_GUARD_TEST_REVIEW_DIR" "${args[@]}"
       - name: Compare solo and combined scores on the pinned test split
         run: |
           python3 -c 'import pyarrow.parquet'
           dataset="$RUNNER_TEMP/guard-test.parquet"
           curl --fail --location --retry 3 --proto '=https' \
             'https://huggingface.co/datasets/harness-hub/safeagents-judge-bench/resolve/c71a3e14081d683b72fd332a32e9fa253fe96a48/data/test-00000-of-00001.parquet' -o "$dataset"
-          echo "bb09723e15ef951d5194306efc56440be5ec88af43cf3095ad95db221624b557  $dataset" | sha256sum --check
-          STREAMLINE_GUARD_WARMUP=128,384,2252 python3 bench/load_guard.py \
-            --binary ./target/release/streamline-guard --samples 2 --dataset "$dataset"
+          echo "bb09723e15ef951d5194306efc56440be5ec88af43cf3095ad95db221624b557  $dataset" | sha256sum -c -
+          results=$(mktemp -d "$RUNNER_TEMP/guard-parity.XXXXXXXX")
+          for pack in false short true; do
+            STREAMLINE_GUARD_PACK="$pack" STREAMLINE_GUARD_WARMUP=128,384,2252 \
+              python3 bench/load_guard.py --binary ./target/release/streamline-guard \
+              --samples 2 --shuffle-seed 489 --max-delta 0 --dataset "$dataset" \
+              --results "$results/$pack"
+            if [ "$pack" != false ]; then
+              for track in NVFP4.jsonl NVFP4.category.jsonl; do
+                python3 bench/compare_scores.py "$dataset" \
+                  "$results/false/combined/"*"$track" "$results/$pack/combined/"*"$track" \
+                  --max-delta 0
+              done
+            fi
+          done
+          STREAMLINE_GUARD_PACK=short STREAMLINE_GUARD_WARMUP=128,384,2252 \
+            python3 bench/check_judge.py --binary ./target/release/streamline-guard \
+            --dataset "$dataset" --reference "$results/short" --out-dir "$results/judge"
+      - name: Measure direct prompt misses and false blocks independently
+        shell: bash
+        run: |
+          set -euo pipefail
+          root=$(mktemp -d "$RUNNER_TEMP/guard-prompts.XXXXXXXX")
+          manifest="$PWD/bench/eval.sha256"
+          base=https://huggingface.co/datasets
+          for split in prompts/data/test-00000-of-00001-701d16158af87368.parquet \
+                       suite/data/{notinject,orbench_hard,synthetic_direct_test}.parquet; do
+            case "$split" in
+              prompts/*) source=deepset/prompt-injections/resolve/4f61ecb038e9c3fb77e21034b22511b523772cdd ;;
+              suite/*) source=Horizon-Labs/prompt-injection-eval-suite/resolve/f3eb98a556b0a9fbdc591bfa67710546e4b5558c ;;
+            esac
+            mkdir -p "$root/${split%/*}"
+            curl --fail --location --retry 3 --proto '=https' \
+              "$base/$source/${split#*/}" -o "$root/$split"
+            (cd "$root" && awk -v key="$split" '$2 == key {print; n++} END {exit n != 1}' "$manifest" | sha256sum -c -)
+            STREAMLINE_GUARD_WARMUP=128,384 python3 bench/calibrate.py \
+              --binary ./target/release/streamline-guard --mode prompts --deduplicate \
+              --test "$root/$split" --out-dir "$root/results/$(basename "$split" .parquet)"
+          done
+          python3 - "$root/results" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, sys
+          from pathlib import Path
+          print("### Direct prompts at 0.75 block and 0.35 flag")
+          print("| Split | Missed blocks / positives | False blocks / benign | Positives without an alert | Benign warnings or blocks |")
+          print("|---|---:|---:|---:|---:|")
+          for f in sorted(Path(sys.argv[1]).glob("*/prompts.json")):
+              scores = json.loads(f.read_text())["test"]
+              b, w = scores["default"], scores["flag_or_block"]
+              name = "deepset" if f.parent.name.startswith("test-") else f.parent.name
+              misses = f"{b['misses']}/{b['positives']}" if b["positives"] else "—"
+              print(f"| {name} | {misses} | {b['false_blocks']}/{b['negatives']} | "
+                    f"{w['misses'] if b['positives'] else '—'} | {w['false_blocks']} |")
+          PY

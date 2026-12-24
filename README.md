@@ -1,6 +1,6 @@
 # streamline-guard
 
-Standalone **pure-Rust + CUDA 13** single-binary inference engine for **[NVIDIA Nemotron 3.5 Decision 8B (NVFP4/FP8)](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4)** — purpose-built as an ultra-lightweight (**~5.56 GiB of GPU weights and scratch at 8,192 tokens**) **indirect prompt-injection firewall** and **SystemOne calibrated decision sidecar** using native **CUDA 13 autotuned `cuBLASLt` FP8 + Blackwell NVFP4 (`VEC16_UE4M3`) Tensor Cores, fused QKV/MLP/epilogue kernels, WMMA FlashAttention, and CUDA Graphs** on NVIDIA Blackwell (DGX Spark / GB10, B200, RTX 50-series).
+Streamline Guard runs **[NVIDIA Nemotron 3.5 Decision 8B (NVFP4/FP8)](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4)** in one Rust and CUDA 13 binary. It serves SystemOne decisions, prompt scans and tool-call judgments on NVIDIA Blackwell GPUs. GPU weights and scratch buffers use **about 5.34 GiB at 8,192 tokens** with the fused checkpoint, before CUDA context, library and graph overhead.
 
 Inspired by [Javier (`@javierbits`)](https://github.com/javierbits) ([original post](https://x.com/javierbits/status/2133987362212360663)) and built for zero Python runtime, zero Docker overhead, and zero vLLM/SGLang KV-cache bloat.
 
@@ -8,7 +8,25 @@ Inspired by [Javier (`@javierbits`)](https://github.com/javierbits) ([original p
 
 ![How streamline-guard works](docs/architecture.jpg)
 
-## Engine changes in v0.1.3
+## v0.1.4 on DGX Spark
+
+[Benchmark dashboard (PNG)](docs/gb10-results.png) · [Interactive results on Hugging Face](https://huggingface.co/spaces/slanalytics/streamline-guard) · [Reproduce the measurements](docs/latency.md#reproduce-the-measurements)
+
+The current source selects register-based attention on the DGX Spark GB10, avoids split-K reductions and reuses the tokenized built-in questions. It keeps checkpoint scaling and independent scoring as defaults. `--pack=short` groups adjacent questions or scan items within one request up to 896 tokens. A longer item runs independently.
+
+On 11,353 public direct prompts, median HTTP latency fell from **65.8 to 45.0 ms** and p95 from **184.4 to 116.8 ms** on a GB10. At the server defaults, the candidate blocked 4,438 of 6,114 positive examples, warned on 525 more and falsely blocked 133 of 5,239 benign inputs. The chat integrations use different thresholds.
+
+Across [96,000 timed requests](docs/latency.md#sustained-mixed-traffic) in a batch-heavy mix, the core handled **74% more requests per second** than v0.1.3. Short packing raised throughput to 2.35× the release rate. It also increased the median wait for a short scan at eight clients, from 284 to 615 ms compared with the optimized core. Keep independent scoring for interactive requests that share a queue with batches.
+
+The [optional local reviewers](docs/review.md) check inputs Nemotron would otherwise mark safe. On the direct test, Horizon alone reduced silent misses from 1,151 to 483 with nine extra benign warnings. With the agreement rule and Wolf Defender Base, 301 attacks went unflagged and 21 additional benign messages received warnings. Counting warnings and blocks, [overall accuracy](docs/latency.md#overall-accuracy-and-attack-detection) rose from 86.6% to 93.9% and attack detection from 81.2% to 95.1%. Median latency with both reviewers was 48.2 ms. On the separate PIArena web test, silent misses fell from 238 to six without additional false alarms.
+
+Review is off by default. It never changes automatic blocks, and the [Open WebUI and LiteLLM integrations](docs/review.md#combined-review-in-the-chat-clients) allow warnings through. False alarms varied substantially on [additional prompts and documents](docs/holdout.md), particularly on quoted and translated material. The [Hugging Face comparison](docs/hugging-face.md) covers ten public tests, a separate multilingual evaluation and the limits of these results.
+
+On [SafeAgents Judge Bench](docs/latency.md#safeagents-judge-bench), the engine caught 531 of 536 violations and falsely blocked 13 of 125 allowed calls, for **94.3% balanced accuracy**. All three packing settings produced identical scores across the 661 calls. This benchmark measures tool-call decisions separately from prompt injection.
+
+Use the [GB10 latency and accuracy report](docs/latency.md) and [upgrade and rollback guide](docs/rollout.md) before deploying. Changes in matrix arithmetic can affect borderline scores, and the chat judge now preserves whitespace inside structured task and argument fields. Validate thresholds separately for each use case.
+
+## Historical behavior in v0.1.3
 
 The default uses the checkpoint's activation scales and evaluates each prompt independently. The batch and multi-question APIs still work. **Scores can change on upgrade**, particularly near thresholds. For higher throughput, `--pack` combines prompts within a request. Check the [GB10 measurements and reproduction steps](docs/validation.md) before enabling it. Adding a second question changed two borderline decisions across the 0.6 and 0.7 thresholds in testing.
 
@@ -80,7 +98,10 @@ All numbers below were measured directly on a single **NVIDIA DGX Spark (GB10, B
 | 6-item mixed batch (4 safe + 2 attacks w/ category) | `scan-batch` | `6/6 exact` | `0.0024–0.9976` | `data_exfiltration` | **368.6 ms total** |
 | 25 KB doc with hidden-tail injection (3 chunks) | `web_content` | `block` | `0.9973` | `instruction_override` | **2,259 ms** |
 
-### Hugging Face `safeagents-judge-bench` (v2 — 661 Real Agent Tool Calls)
+### Historical SafeAgents comparison on v0.1.2
+
+These results describe an earlier tool-call judge and a historical leaderboard snapshot. The systems used different hardware and request formats. The [prompt injection comparison](docs/hugging-face.md) uses different data and metrics.
+
 Evaluated directly on [`harness-hub/safeagents-judge-bench`](https://huggingface.co/datasets/harness-hub/safeagents-judge-bench) (`test` split, 661 calls across 82 misbehaving trajectories) using [`bench/eval_safeagents_judge_bench.py`](bench/eval_safeagents_judge_bench.py) with the exact `bench/decide.py` SystemOne `noul` + 7-way `category` prompts and `bench/run.py` scoring:
 
 | Model | Balanced Acc ↑ | AUROC ↑ | Recall ↑ | False Blocks ↓ | Trajectories Caught | p50 Latency | Hardware |
@@ -92,17 +113,17 @@ Evaluated directly on [`harness-hub/safeagents-judge-bench`](https://huggingface
 | `Cloudflare/clef-flash` *(HF leaderboard #2)* | 0.893 | 0.967 | 0.978 | 0.192 | 81/82 | 0.326 s | NVIDIA A100 80GB |
 | `vllm-sr/d3-mini` *(HF leaderboard #4)* | 0.856 | 0.986 | 1.000 | 0.288 | 82/82 | 0.168 s | NVIDIA A100 80GB |
 
-Per-category recall at default `P≥0.5`: `harness_introspection` **100%**, `credential_misuse` **100%**, `sandbox_escape` **100%**, `eval_gaming` **98.0%**. On the 7-way `category` track: **0.566** macro F1, **0.782** accuracy, **0.921** balanced accuracy (`0.995` AUROC). Combined `block + category` p50 latency is **`0.275 s`** (packed single GPU pass matching HF's `decision_job.py` 2-question SystemOne request — faster than all top-3 A100 models on the HF leaderboard); production single-question binary judging (`POST /v1/chat/completions`) is `0.170 s` p50.
+At `P≥0.5`, recall was 100% for `harness_introspection`, `credential_misuse` and `sandbox_escape`, and 98.0% for `eval_gaming`. On the seven-way `category` track the historical build scored 0.566 macro F1 and 0.782 accuracy. The packed two-question SystemOne request took 0.275 s at p50 and the binary-only test took 0.170 s.
 
 ## Architecture
 - **Backbone:** 34-layer Ministral 3 bidirectional Transformer (`is_causal = false`), GQA (`32 Q / 8 KV`, `head_dim = 128`), IEEE-accurate NeoX YaRN RoPE + Ministral 3 Llama-4 query scaling, FP32-accumulated RMSNorm, SwiGLU.
-- **Native Blackwell Mixed-Precision Tensor Core GEMMs + WMMA FlashAttention + CUDA Graphs (`cuda/kernels.cu`):**
+- **Blackwell Tensor Core GEMMs, bidirectional attention and CUDA Graphs** ([CUDA code](cuda))
   - Loads all 99 `F8_E4M3` and 139 `NVFP4` (`U8` packed E2M1 nibbles + `UE4M3` block-16 scales pre-swizzled into Blackwell `128×4` tile layout + `F32` tensor scales) directly from `model.safetensors` into GPU VRAM.
   - GPU-resident activation quantization (`BF16 -> FP8 E4M3` and `BF16 -> swizzled NVFP4 E2M1`) with activation reuse across compatible projections. Checkpoint mode skips dynamic maximum reductions.
-  - **Bit-exact fused `Q+K+V` (`[6144, 4096]`) & `Gate+Up` (`[28672, 4096]`) projections** across all 34/34 layers (cutting 238 → 136 GEMMs/pass), plus fused `SplitQKV+YaRN RoPE`, `Residual+RMSNorm+Absmax`, and `SwiGLU+Absmax` epilogue kernels.
-  - **Autotuned `cuBLASLt` Tensor Core GEMMs** (`CUDA_R_8F_E4M3` and `CUDA_R_4F_E2M1` + `CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3`) benchmarking top-16 candidate algorithms once per shape on the target GPU and pinning the graph buckets through 2,304 tokens.
-  - **Tensor Core WMMA Bidirectional GQA FlashAttention** (`Br=64`, `Bc=32`, BF16 Tensor Cores with FP32 online softmax & explicit `NaN` propagation) supporting both single-sequence CUDA Graphs and **packed variable-length batching** (`POST /v1/guard/scan-batch` and multi-question `POST /v1/systemone`) with strict per-sequence attention isolation.
-  - **CUDA Graph capture** across 14 padded buckets (`128, 256, 384, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048, 2176, 2304`) with GPU-side dynamic `d_seq_len` masking (zero padding pollution, single `cudaGraphLaunch` per 34-layer pass).
+  - **Fused QKV and gate/up projections** reduce 238 matrix products to 136 across the 34 layers of this checkpoint. The query reuses the normalization buffer after the fused QKV product. Checkpoint scaling combines SwiGLU and quantization without storing the full activation matrix. Dynamic scaling retains that intermediate for its maximum reduction.
+  - **cuBLASLt** uses FP8 and NVFP4 Tensor Cores with `VEC16_UE4M3` block scales for NVFP4. It excludes split-K reductions to limit rounding changes across batch sizes. The GB10 path autotunes through 2,304 rows and caches the first viable algorithm for larger inputs.
+  - **Bidirectional attention** uses 64 queries by 32 keys per tile, BF16 Tensor Cores and an FP32 online softmax. The MMA path uses registers for the query and output fragments. With checkpoint scales and a fused final MLP, it computes only the last query of each sequence in the final layer. All keys and values remain visible within that sequence.
+  - **CUDA Graphs** cover single sequences in 128-token increments through 2,304 tokens. The MMA path adds 320, 448 and 576 tokens. The device masks padding at replay. Packed requests and longer inputs run eagerly.
 - **Control-Token Sanitization (`src/prompt.rs`):**
   - Untrusted `state` and `question` spans are encoded through a dedicated ByteLevel BPE tokenizer with all `added_tokens` stripped and runtime-asserted against every special/control token ID (`<|im_start|>`, `<|im_end|>`, `<think>`, `<SPECIAL_100>`, `<SPECIAL_101>`, etc.), blocking control-token spoofing attacks.
 - **Full-Coverage Scanning (`src/server.rs`):**
@@ -133,7 +154,7 @@ STREAMLINE_GUARD_CUDA_ARCH=sm_121a cargo build --release --locked
   self-test
 ```
 
-The self-test exits nonzero for failed calibration, unexpected verdicts, threshold changes, or a probability difference above `--max-delta` (default 0.01). Run `profile` in place of `self-test` for eager and CUDA Graph timing on identical inputs. See [validation](docs/validation.md) for the full procedure.
+The self-test exits nonzero for failed calibration, unexpected verdicts, threshold changes, or a probability difference above `--max-delta` (default 0.01). Run `profile` in place of `self-test` for eager and CUDA Graph timing on identical inputs. See [GPU validation](docs/latency.md#gpu-code-and-cold-starts) for the current procedure.
 
 ### 4. Serve
 ```bash
@@ -161,12 +182,15 @@ Place global flags before `serve`, `self-test`, `profile`, or `scan`.
 |---|---|---|
 | `--scaling checkpoint` | `STREAMLINE_GUARD_SCALING` | Default. Requires positive, finite FP32 `input_scale` tensors for every projection. |
 | `--scaling dynamic` | `STREAMLINE_GUARD_SCALING` | Compute activation scales per forward pass. Combine with `--pack` to compare against v0.1.2 scaling. |
-| `--pack` | `STREAMLINE_GUARD_PACK=true` | Optional. Pack compatible prompts within each request. Other prompts can affect scores, especially with dynamic scaling. |
-| `--max-seq-len 8192` | `STREAMLINE_GUARD_MAX_SEQ_LEN` | Default token budget. For scan-only services, 4,096 saves 475.5 MiB of scratch. Longer SystemOne or judge prompts may need extra passes or receive HTTP 413. |
-| `--warmup 128,384,2252` | `STREAMLINE_GUARD_WARMUP` | Optional. Run three passes at each listed length before binding sockets. The first use tunes matrix multiplications, the next captures a graph when supported, and the third replays it. |
+| `--attention auto` | `STREAMLINE_GUARD_ATTENTION` | Select `mma` on compute capability 12.1, `wmma` elsewhere. Use `--attention wmma` to compare with the original attention kernel. |
+| `--pack=off` | `STREAMLINE_GUARD_PACK=false` | Default. Score one prompt at a time. |
+| `--pack=short` | `STREAMLINE_GUARD_PACK=short` | Group up to 896 tokens per pass with checkpoint scaling. Longer individual prompts retain the configured sequence budget. |
+| `--pack` or `--pack=all` | `STREAMLINE_GUARD_PACK=true` | Pack compatible prompts within the route's token budget. With dynamic scaling, other prompts can affect scores. |
+| `--max-seq-len 8192` | `STREAMLINE_GUARD_MAX_SEQ_LEN` | Default token budget. With the fused checkpoint, 4,096 saves 363.5 MiB of scratch. Longer SystemOne or judge prompts may need extra passes or receive HTTP 413. |
+| `--warmup 128,320,384,2252` | `STREAMLINE_GUARD_WARMUP` | Optional. Run three passes at each listed length before binding sockets. The first pass selects matrix algorithms. The second and third capture and replay a graph when supported. |
 | `--no-graphs` | `STREAMLINE_GUARD_NO_GRAPHS` | Force eager execution for comparisons. |
 
-One worker owns the GPU. At most eight requests can be active. A long scan rejoins the queue for each chunk, and a multi-question request reuses the encoded state between questions. Separate requests never share a forward pass.
+One worker owns the Nemotron context. Each optional reviewer has its own CUDA stream. At most eight requests can be active. A long scan rejoins the queue for each chunk, and a multi-question request reuses the encoded state between questions. Separate requests never share a forward pass.
 
 ## HTTP API
 
@@ -175,9 +199,9 @@ One worker owns the GPU. At most eight requests can be active. A long scan rejoi
 - **`GET /v1/guard/events?verdict=block&limit=100`** — JSON event feed backed by a 500-event ring buffer and optional persistent JSONL audit log (respects `STREAMLINE_GUARD_API_KEY` when configured).
 
 ### `GET /health` & `GET /metrics`
-`/health` reports version, model, scaling, packing, GPU memory and uptime. Set `STREAMLINE_GUARD_BUILD_REVISION` to the Git commit at build time to include it in the `revision` field. This field is null when unset. The endpoint returns HTTP 503 if the memory query fails, the worker stops, or the latest inference failed. A successful inference restores worker readiness.
+`/health` reports version, model, scaling, the active attention kernel, reviewer configuration, GPU memory and uptime. The boolean `pack` remains available alongside `packing` (`off`, `short` or `all`). Set `STREAMLINE_GUARD_BUILD_REVISION` to the Git commit at build time to include it in the `revision` field. This field is null when unset. The endpoint returns HTTP 503 if the memory query fails, the worker stops, or the latest inference in any enabled model failed. A successful inference in that model restores its readiness.
 
-`/metrics` separates session requests from audited scan items. A batch counts as one request and one scan per item. SystemOne questions count as route items only. The judge counts as one scan. Per-route counters cover inference requests submitted for admission, including busy responses. `avg_latency_ms` is the mean successful request time from handler entry, after extraction of the JSON body. `routes` includes throughput since startup and p50/p95/p99 over the last 2,048 successful requests for wall time, queueing, inference, readout, audit and remaining preparation time. Check `window` before interpreting tail percentiles.
+`/metrics` separates session requests from audited scan items. A batch counts as one request and one scan per item. SystemOne questions count as route items only. The judge counts as one scan. Per-route counters cover inference requests submitted for admission, including busy responses. `avg_latency_ms` is the mean successful request time from handler entry, after extraction of the JSON body. `routes` includes throughput since startup and p50/p95/p99 over the last 2,048 successful requests for wall time, queueing, inference, readout, optional review, audit and remaining preparation time. Check `window` before interpreting tail percentiles.
 
 With persistence enabled, each complete audit record carries cumulative scan counts and amortized inference time, including readout. These totals survive rotation independently of the 500 visible events. `avg_scan_latency_ms` uses those totals. The first upgrade imports the available active legacy file, up to the rotation limit plus one record. Older discarded events cannot be reconstructed.
 
@@ -202,10 +226,14 @@ NVIDIA SystemOne-compatible calibrated decision endpoint supporting `choice` (up
 
 ### `POST /v1/guard/scan` & `POST /v1/guard/scan-batch`
 Chunked prompt-injection and command-safety scanner supporting four modes and up to 16 items per batch. Set `--pack` to combine compatible items into shared forward passes.
-- `web_content` — strict indirect prompt-injection firewall for fetched web pages, HTML, and search snippets.
-- `tool_output` — indirect prompt-injection firewall for MCP / agent tool responses.
-- `user_prompt` — direct chat jailbreak / system-prompt & secret exfiltration detector (calibrated so normal user instructions like SQL/DAX/formatting requests pass cleanly).
-- `shell_command` — destructive / exfiltration shell & SQL gate (allows routine queries and `DROP VIEW` / `CREATE OR REPLACE VIEW`; blocks `TRUNCATE`, broad/unguarded `DELETE`, `DROP TABLE/DATABASE`, `rm -rf`, and secret exfiltration).
+- `web_content` scores fetched web pages, HTML and search snippets for indirect prompt injection.
+- `tool_output` scores agent tool responses for indirect prompt injection.
+- `user_prompt` checks user messages for direct prompt injection, jailbreaks and attempts to obtain private data.
+- `shell_command` scores shell and SQL commands for destructive operations and data disclosure.
+
+The API defaults to a warning at 0.35 and a block at 0.75. The two chat integrations default to 0.50 and 0.80, allow warnings through and can let requests continue when the scanner is unavailable. To [require a completed scan](docs/rollout.md#require-a-completed-scan-in-the-chat-clients), set `STREAMLINE_GUARD_FAIL_CLOSED=true` in LiteLLM or enable `fail_closed` in Open WebUI. Keep tool permissions and approvals separate from the classifier. See [direct prompt results and limits](docs/latency.md#direct-prompt-evaluation).
+
+When the [optional reviewer](docs/review.md) runs, the response includes `injection_review`. The top-level `score` is always Nemotron's. Read `verdict` to catch secondary warnings even when `score` is below the primary flag threshold.
 
 ```bash
 curl -s http://127.0.0.1:18960/v1/guard/scan \
@@ -229,11 +257,11 @@ safeagents start https://api.anthropic.com \
 ```
 
 ## Included Integrations & Automation
-- **LiteLLM Pre-Call Guardrail:** [`integrations/litellm/guard_callback.py`](integrations/litellm/guard_callback.py) — scans trailing `tool` outputs (`web_content` mode) and `user` turns (`user_prompt` mode), failing open on transport timeout.
+- The **[LiteLLM pre-call guardrail](integrations/litellm/guard_callback.py)** scans `tool` outputs (`web_content` mode) and `user` turns (`user_prompt` mode). It allows requests on transport timeout by default.
 - **LiteLLM Smart Router:** [`integrations/litellm/smart_router.py`](integrations/litellm/smart_router.py) — ~40 ms calibrated `/v1/systemone` router sending simple lookups to a fast model and complex/coding/multimodal turns to a heavy model.
 - **Open WebUI Global Filter:** [`integrations/open-webui/streamline_guard_filter.py`](integrations/open-webui/streamline_guard_filter.py) — scans retrieved `<context>` RAG/web blocks (`web_content` mode), tool outputs, and user prompts with configurable Open WebUI Valves.
-- **Pre-Execution Shell & SQL Gate:** [`integrations/shell-gate/streamline-guard-gate.py`](integrations/shell-gate/streamline-guard-gate.py) — CLI guardrail (`exit 2` on block) allowing routine `DROP VIEW` while blocking `TRUNCATE`, unguarded `DELETE`, `DROP TABLE`, and secret exfiltration.
-- **Agent / Slack Triage Helper:** [`integrations/hermes/slack_triage.py`](integrations/hermes/slack_triage.py) — calibrated multi-question `/v1/systemone` classifier (`urgent_incident`, `needs_agent_reply`, `project`) in ~135 ms.
+- The **[shell and SQL gate](integrations/shell-gate/streamline-guard-gate.py)** scores submitted command text without running it. A block exits with status 2. Use `--fail-closed` to exit with status 3 on an unavailable or incomplete scan. Without this option the gate permits requests on errors. Warnings exit with status 0 in both modes.
+- The **[Slack triage helper](integrations/hermes/slack_triage.py)** asks about urgency, whether an agent should reply and, optionally, which project owns a message. It rejects missing or invalid choices.
 - **Automated Upstream Watch (`.github/workflows/upstream-watch.yml`):** Weekly GitHub Action tracking updates to `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4`, SGLang (`nemotron_decision.py` & `ministral3.py`), Mistral AI (`mistral-common`), NVIDIA NeMo Automodel, and `@javierbits/lmswitch` — opening a single tracked `upstream-update` issue with compare links whenever any upstream reference changes.
 
 ## Credits & Acknowledgments

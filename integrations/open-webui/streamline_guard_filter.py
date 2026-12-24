@@ -2,15 +2,18 @@
 title: Streamline Guard (Nemotron 3.5 Decision 8B)
 author: Streamline Analytics
 version: 0.3.0
-description: Scans retrieved RAG/web <context> blocks, current-turn tool outputs (strict indirect prompt-injection mode), and current-turn user prompts (direct jailbreak/exfil mode) via streamline-guard before reaching your upstream LLM. Caches cleared chunks, scans head/mid/tail windows on very large attachments instead of hard-blocking legitimate users (configurable via reject_oversized), and fails open on transport timeouts.
+description: Scans retrieved context, current-turn tool outputs and user prompts before reaching your upstream LLM. By default, it caches cleared chunks, samples oversized attachments and allows requests on transport timeouts. Enable fail_closed to require a complete scan of every selected segment.
 """
 
-from collections import OrderedDict
+from __future__ import annotations
+
 import hashlib
 import math
 import re
 import sys
-from typing import Any, Awaitable, Callable, Optional
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 import httpx
 from pydantic import BaseModel, Field
@@ -129,7 +132,11 @@ class Filter:
             default=10.0,
             gt=0.5,
             le=60.0,
-            description="Guard request timeout in seconds (fail-open on timeout)",
+            description="Guard request timeout per window in seconds",
+        )
+        fail_closed: bool = Field(
+            default=False,
+            description="Require a complete scan, reject oversized text and bypass cached decisions. Warnings still pass.",
         )
         reject_oversized: bool = Field(
             default=False,
@@ -140,9 +147,15 @@ class Filter:
         self.valves = self.Valves()
         self._safe_cache: OrderedDict[str, bool] = OrderedDict()
 
-    def _cache_key(self, mode: str, text: str, flag_t: float, block_t: float) -> str:
+    def _incomplete(self, mode: str, reason: str) -> None:
+        action = "reject" if self.valves.fail_closed else "fail-open"
+        _log(f"incomplete scan ({action}) mode={mode} reason={reason}")
+        if self.valves.fail_closed:
+            raise ValueError("Streamline Guard could not complete the scan.") from None
+
+    def _cache_key(self, url: str, mode: str, text: str, flag_t: float, block_t: float) -> str:
         h = hashlib.sha256()
-        h.update(f"{mode}:{flag_t:.3f}:{block_t:.3f}:".encode())
+        h.update(repr((url, mode, flag_t, block_t)).encode())
         h.update(text.encode("utf-8", "replace"))
         return h.hexdigest()
 
@@ -196,7 +209,7 @@ class Filter:
                         if rem:
                             user_parts.append(rem)
 
-        reject_oversized = bool(self.valves.reject_oversized)
+        reject_oversized = self.valves.fail_closed or self.valves.reject_oversized
         segments: list[tuple[str, str]] = []
         if untrusted_data_parts:
             for w in _split_windows("\n\n".join(untrusted_data_parts), reject_oversized=reject_oversized):
@@ -215,11 +228,11 @@ class Filter:
         text: str,
         flag_t: float,
         block_t: float,
-        emitter: Optional[Callable[[dict], Awaitable[None]]],
+        emitter: Callable[[dict], Awaitable[None]] | None,
         depth: int = 0,
     ) -> None:
-        cache_key = self._cache_key(mode, text, flag_t, block_t)
-        if depth == 0 and self._is_cached_safe(cache_key):
+        cache_key = self._cache_key(url, mode, text, flag_t, block_t)
+        if depth == 0 and not self.valves.fail_closed and self._is_cached_safe(cache_key):
             return
 
         try:
@@ -234,8 +247,8 @@ class Filter:
                     "block_threshold": block_t,
                 },
             )
-        except Exception as exc:
-            _log(f"unreachable (fail-open) mode={mode} err={type(exc).__name__}")
+        except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:
+            self._incomplete(mode, type(exc).__name__)
             return
 
         if resp.status_code == 413:
@@ -246,12 +259,12 @@ class Filter:
                 await self._scan_one(client, url, headers, mode, text[max(0, mid - ov) :], flag_t, block_t, emitter, depth + 1)
                 return
             _log(f"REJECT-413 mode={mode} len={len(text)} reject_oversized={self.valves.reject_oversized}")
-            if self.valves.reject_oversized:
+            if self.valves.reject_oversized or self.valves.fail_closed:
                 raise ValueError("Blocked by Streamline Guard: content exceeded scan budget.")
             return
 
         if resp.status_code != 200 or len(resp.content) > _MAX_GUARD_RESP_BYTES:
-            _log(f"non-200/oversized (fail-open) mode={mode} status={resp.status_code}")
+            self._incomplete(mode, f"status={resp.status_code} bytes={len(resp.content)}")
             return
 
         try:
@@ -259,10 +272,13 @@ class Filter:
             verdict = str(result.get("verdict") or "").strip().lower()
             score = float(result.get("score", 0.0))
             if not math.isfinite(score) or not (0.0 <= score <= 1.0):
-                return
+                raise ValueError("invalid score")
+            if self.valves.fail_closed and (verdict not in ("safe", "flag", "block")
+                                            or type(result.get("score")) not in (int, float)):
+                raise ValueError("missing or invalid scan decision")
             category = str(result.get("category") or "unknown")[:64]
-        except Exception:
-            _log(f"invalid guard JSON (fail-open) mode={mode}")
+        except (AttributeError, TypeError, ValueError, OverflowError, RecursionError):
+            self._incomplete(mode, "invalid response")
             return
 
         if verdict == "block" or score >= block_t:
@@ -282,30 +298,48 @@ class Filter:
                 f"(category={category}, score={score:.2f})."
             )
 
+        if self.valves.fail_closed:
+            count = result.get("chunks_scanned")
+            total = result.get("total_chunks")
+            if (type(count) is not int or type(total) is not int or count < 1 or count != total
+                    or result.get("early_stopped") is not False):
+                self._incomplete(mode, "incomplete coverage")
+
         if verdict == "flag" or score >= flag_t:
-            _log(f"FLAG mode={mode} score={score:.4f} category={category}")
+            # A separate review score can explain a warning below flag_t.
+            # Only the primary score participates in the block rule above.
+            review = result.get("injection_review")
+            other = review.get("score") if isinstance(review, dict) else None
+            extra = ""
+            if type(other) in (int, float) and 0 <= other <= 1:
+                extra = f", review={other:.4f}"
+            wolf = review.get("wolf") if isinstance(review, dict) else None
+            value = wolf.get("score") if isinstance(wolf, dict) else None
+            if type(value) in (int, float) and 0 <= value <= 1:
+                extra += f", wolf={value:.4f}"
+            _log(f"FLAG mode={mode} score={score:.4f}{extra} category={category}")
             if emitter:
                 await emitter(
                     {
                         "type": "status",
                         "data": {
-                            "description": f"Streamline Guard warning: suspicious instructions flagged ({category}, score={score:.2f})",
+                            "description": f"Streamline Guard warning: suspicious instructions flagged ({category}, score={score:.2f}{extra})",
                             "done": True,
                         },
                     }
                 )
             return
 
-        if depth == 0:
+        if not self.valves.fail_closed and depth == 0 and verdict == "safe" and type(result.get("score")) in (int, float):
             self._mark_cached_safe(cache_key)
 
     async def inlet(
         self,
         body: dict,
-        __user__: Optional[dict] = None,
-        __event_emitter__: Optional[Callable[[dict], Awaitable[None]]] = None,
+        __user__: dict | None = None,
+        __event_emitter__: Callable[[dict], Awaitable[None]] | None = None,
     ) -> dict:
-        if not self.valves.enabled or not self.valves.guard_url.strip():
+        if not self.valves.enabled or (not self.valves.guard_url.strip() and not self.valves.fail_closed):
             return body
 
         flag_t = max(0.01, min(self.valves.flag_threshold, 1.0))
@@ -313,6 +347,9 @@ class Filter:
 
         segments = self._collect_segments(body)
         if not segments:
+            return body
+        if not self.valves.guard_url.strip():
+            self._incomplete(segments[0][0], "no guard URL")
             return body
 
         url = self.valves.guard_url.strip().rstrip("/") + "/v1/guard/scan"

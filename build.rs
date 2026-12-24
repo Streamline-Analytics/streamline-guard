@@ -3,7 +3,12 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
-    println!("cargo:rerun-if-changed=cuda/kernels.cu");
+    let sources = ["kernels", "review"];
+    for source in sources {
+        println!("cargo:rerun-if-changed=cuda/{source}.cu");
+    }
+    println!("cargo:rerun-if-changed=cuda/attention.cuh");
+    println!("cargo:rerun-if-changed=cuda/quantize.cuh");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=STREAMLINE_GUARD_CUDA_ARCH");
 
@@ -20,7 +25,6 @@ fn main() {
     let cuda_home = env::var("CUDA_HOME").unwrap_or_else(|_| "/usr/local/cuda".to_string());
     let nvcc = PathBuf::from(&cuda_home).join("bin/nvcc");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
-    let obj_path = out_dir.join("kernels.o");
     let lib_path = out_dir.join("libnemotron_kernels.a");
 
     // The B200 cannot use compute_120 PTX. Include its native image in portable builds.
@@ -58,30 +62,29 @@ fn main() {
     // NOTE: Intentionally omit `--use_fast_math` so YaRN RoPE `cosf`/`sinf` keep IEEE range
     // reduction accuracy at long sequence lengths (up to 131K tokens) and softmax/RMSNorm keep
     // IEEE division/denormal semantics.
-    let mut cmd = Command::new(&nvcc);
-    cmd.args([
-        "-O3",
-        "-Xcompiler",
-        "-fPIC",
-        "-std=c++17",
-        "-c",
-        "cuda/kernels.cu",
-        "-o",
-    ])
-    .arg(&obj_path)
-    .args(&gencode);
-
-    let status = cmd
-        .status()
-        .unwrap_or_else(|e| panic!("Failed to invoke nvcc at {}: {e}", nvcc.display()));
-    assert!(status.success(), "nvcc failed compiling cuda/kernels.cu");
-
-    let ar_status = Command::new("ar")
-        .args(["crus"])
-        .arg(&lib_path)
-        .arg(&obj_path)
-        .status()
-        .expect("Failed to run ar");
+    let mut archive = Command::new("ar");
+    archive.arg("crs").arg(&lib_path);
+    for name in sources {
+        let source = format!("cuda/{name}.cu");
+        let object = out_dir.join(format!("{name}.o"));
+        let status = Command::new(&nvcc)
+            .args([
+                "-O3",
+                "-Xcompiler",
+                "-fPIC",
+                "-std=c++17",
+                "-c",
+                &source,
+                "-o",
+            ])
+            .arg(&object)
+            .args(&gencode)
+            .status()
+            .unwrap_or_else(|e| panic!("Failed to invoke nvcc at {}: {e}", nvcc.display()));
+        assert!(status.success(), "nvcc failed compiling {source}");
+        archive.arg(object);
+    }
+    let ar_status = archive.status().expect("Failed to run ar");
     assert!(
         ar_status.success(),
         "ar failed creating libnemotron_kernels.a"

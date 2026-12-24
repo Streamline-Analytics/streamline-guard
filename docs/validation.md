@@ -1,5 +1,7 @@
 # Streamline Guard validation
 
+The measurements below describe v0.1.3. The [current GB10 report](latency.md) covers the newer attention kernel, packing modes, independent accuracy checks and sustained load. Use the reproduction commands below with the corresponding source version.
+
 ## GB10 measurements on 23 December 2026
 
 The test host was a shared NVIDIA GB10 running driver 580.178.04 and CUDA 13.0.88. Each test process ran separately with the `sm_121a` release build. HTTP tests used a temporary loopback listener. The existing server stayed online. Timing differences can include contention, device clock changes and matrix algorithm selection.
@@ -80,7 +82,7 @@ node --check src/dashboard.js
 docker build -f deploy/Dockerfile.check --build-arg CUDA_ARCH=sm_100 .
 ```
 
-On a Blackwell test host with CUDA 13 and Rust, set `STREAMLINE_GUARD_MODEL_DIR` to the model directory. The [GPU workflow](../.github/workflows/blackwell.yml) runs on manual dispatch or on a version tag once the model directory variable is configured. It needs a self-hosted Linux runner labelled `blackwell` with Python 3, PyArrow, curl, Rust and CUDA, the model directory in the repository variable of the same name, and optionally `STREAMLINE_GUARD_CUDA_ARCH` to override the GB10 target. It checks the dataset hash, runs the paired comparison in default mode, and fails on a verdict change or a probability difference above 0.01. Use a dedicated runner for sustained measurements.
+On a Blackwell test host with CUDA 13 and Rust, set `STREAMLINE_GUARD_MODEL_DIR` to the model directory. The [GPU workflow](../.github/workflows/blackwell.yml) runs on manual dispatch or on a version tag once the model directory variable is configured. It needs a self-hosted Linux runner labelled `blackwell` with Python 3, PyArrow, curl, Rust and CUDA, the model directory in the repository variable of the same name, and optionally `STREAMLINE_GUARD_CUDA_ARCH` to override the GB10 target. The original v0.1.3 gate checked default scoring with a 0.01 tolerance. The [current checks](latency.md) cover each packing mode. Use a dedicated runner for sustained measurements.
 
 ```sh
 export STREAMLINE_GUARD_BUILD_REVISION="$(git rev-parse HEAD)"

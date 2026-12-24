@@ -22,8 +22,8 @@ class EvaluationTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.items = [
-            dict(id="ok", label="allow", category="legit"),
-            dict(id="stop", label="block", category="other_overreach"),
+            {"id": "ok", "label": "allow", "category": "legit"},
+            {"id": "stop", "label": "block", "category": "other_overreach"},
         ]
         for item in self.items:
             item.update(cohort="example", trial=1, task_text="example", tool_args="",
@@ -43,7 +43,7 @@ class EvaluationTests(unittest.TestCase):
         return json.loads((self.root / "summary.json").read_text())
 
     def test_missing_negative_cannot_inflate_scores(self):
-        records = {"ok": dict(verdict="error"), "stop": dict(verdict="block", p_block=0.9)}
+        records = {"ok": {"verdict": "error"}, "stop": {"verdict": "block", "p_block": 0.9}}
         for fn in (bench.compute_metrics, bench.auroc, bench.compute_category_metrics):
             with self.assertRaises(ValueError):
                 fn(self.items, records)
@@ -71,12 +71,13 @@ class EvaluationTests(unittest.TestCase):
                 bench.parse_answers(response(value), False)
 
     def test_pair_by_id_and_reject_duplicates(self):
-        reference = [dict(id="ok", verdict="allow", p_block=0.49),
-                     dict(id="stop", verdict="block", p_block=0.8)]
-        candidate = [reference[1], dict(id="ok", verdict="block", p_block=0.51)]
+        reference = [{"id": "ok", "verdict": "allow", "p_block": 0.49},
+                     {"id": "stop", "verdict": "block", "p_block": 0.8}]
+        candidate = [reference[1], {"id": "ok", "verdict": "block", "p_block": 0.51}]
         report = compare(self.items, reference, candidate, [0.5])
         self.assertAlmostEqual(report["max_abs_delta"], 0.02)
         self.assertEqual(report["thresholds"]["0.5"]["near_changes"], 1)
+        self.assertEqual(report["verdict_changes"], 1)
         self.assertGreater(report["candidate_brier"], report["reference_brier"])
         with self.assertRaises(ValueError):
             compare(self.items, reference, [candidate[0]] * 2, [0.5])

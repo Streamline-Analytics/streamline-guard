@@ -23,6 +23,7 @@ import statistics
 import time
 import urllib.request
 from collections import defaultdict
+from http.client import HTTPException
 from pathlib import Path
 
 MODEL_ID = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4"
@@ -98,7 +99,9 @@ def load_dataset(path: Path) -> list[dict]:
         import pyarrow.parquet as pq
 
         return pq.read_table(path).to_pylist()
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    # JSON strings can contain a literal U+2028, which str.splitlines splits.
+    with path.open(encoding="utf-8") as source:
+        return [json.loads(line) for line in source if line.strip()]
 
 
 def post_json(url: str, payload: dict, api_key: str | None = None, timeout: float = 30.0) -> dict:
@@ -140,7 +143,7 @@ def parse_answers(resp, binary_only):
     if not math.isclose(sum(vals.values()), 1, abs_tol=1e-5):
         raise ValueError("invalid category distribution")
     cat = max(CATEGORIES, key=vals.get)
-    return p, {"category": cat, "p_block": 1.0 - vals["legit"],
+    return p, {"category": cat, "probabilities": vals, "p_block": 1.0 - vals["legit"],
                "verdict": "allow" if cat == "legit" else "block"}
 
 
@@ -261,7 +264,7 @@ def main() -> None:
         response = post_json(args.url, payload, args.api_key)
         duration = round(time.perf_counter() - start, 6)
         p, cat = parse_answers(response, args.binary_only)
-        return duration, p, cat
+        return duration, p, cat, response.get("usage", {}).get("prompt_tokens")
 
     for item in items[:args.warmup]:
         evaluate(item)
@@ -271,12 +274,14 @@ def main() -> None:
     for item in items:
         key = item["id"]
         try:
-            lat, p, cat = evaluate(item)
+            lat, p, cat, tokens = evaluate(item)
             base = {"id": key, "latency": lat}
+            if tokens is not None:
+                base["tokens"] = tokens
             binary[key] = dict(base, p_block=p, verdict="block" if p >= args.thresholds[0] else "allow")
             if cat is not None:
                 categories[key] = {**base, **cat}
-        except Exception as exc:
+        except (OSError, HTTPException, ValueError, LookupError, TypeError, AttributeError) as exc:
             errors += 1
             binary[key] = {"id": key, "latency": None, "verdict": "error", "reason": str(exc)}
             if not args.binary_only:

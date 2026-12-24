@@ -10,14 +10,14 @@ STREAMLINE_GUARD_API_KEY, and enable via:
 Scans:
 - All `tool` / `function` / `tool_result` outputs using `mode="web_content"` (strict indirect
   prompt-injection defense, including nested Anthropic/MCP tool_result blocks).
-- All `user` chat turns using `mode="user_prompt"` (calibrated for interactive BI/chat so normal
-  instructions like "reply with X" or "write SQL/DAX" never false-positive, while jailbreaks and
-  system-prompt/secret exfiltration attempts are blocked).
+- User chat turns using `mode="user_prompt"` for direct injection and jailbreak detection.
+  By default, the callback logs warnings at 0.50 and blocks at 0.80. Both misses and false
+  blocks are possible. Check tool permissions separately before acting on a request.
 - Long inputs are split into overlapping windows (zero silent middle blind spot); HTTP 413 triggers
   adaptive bisection or fail-closed rejection (never fails open on 413).
 
-Fails open on network/timeout/5xx so upstream chat traffic remains available if streamline-guard
-is stopped. Never logs prompt bodies or secrets.
+By default, requests continue on a scanner outage or timeout. Set STREAMLINE_GUARD_FAIL_CLOSED=true
+to require a complete decision on each segment. Warnings still pass. Never logs prompt bodies.
 """
 
 from __future__ import annotations
@@ -36,6 +36,10 @@ GUARD_API_KEY = os.environ.get("STREAMLINE_GUARD_API_KEY", "").strip()
 GUARD_FLAG_THRESHOLD = float(os.environ.get("STREAMLINE_GUARD_FLAG_THRESHOLD", "0.50"))
 GUARD_BLOCK_THRESHOLD = float(os.environ.get("STREAMLINE_GUARD_BLOCK_THRESHOLD", "0.80"))
 GUARD_TIMEOUT_SECS = float(os.environ.get("STREAMLINE_GUARD_TIMEOUT_SECS", "10.0"))
+_FAIL_CLOSED = os.environ.get("STREAMLINE_GUARD_FAIL_CLOSED", "false").strip().lower()
+if _FAIL_CLOSED not in ("true", "false", "1", "0", "yes", "no", "on", "off"):
+    raise ValueError("STREAMLINE_GUARD_FAIL_CLOSED must be a boolean")
+GUARD_FAIL_CLOSED = _FAIL_CLOSED in ("true", "1", "yes", "on")
 WINDOW_CHARS = 32_000
 OVERLAP_CHARS = 2_000
 MAX_WINDOWS_PER_SEGMENT = 8
@@ -163,6 +167,17 @@ def _log(msg: str) -> None:
     sys.stderr.flush()
 
 
+def _incomplete(caller: str, mode: str, reason: str) -> None:
+    action = "reject" if GUARD_FAIL_CLOSED else "fail-open"
+    _log(f"incomplete scan ({action}) caller={caller} mode={mode} reason={reason}")
+    if GUARD_FAIL_CLOSED:
+        raise HTTPException(
+            status_code=503,
+            detail={"error": {"message": "Streamline Guard could not complete the scan.",
+                              "type": "streamline_guard_unavailable", "code": 503}},
+        ) from None
+
+
 class StreamlineGuardCallback(CustomLogger):
     async def _scan_text(
         self,
@@ -187,8 +202,8 @@ class StreamlineGuardCallback(CustomLogger):
                     "block_threshold": GUARD_BLOCK_THRESHOLD,
                 },
             )
-        except Exception as exc:
-            _log(f"unreachable (fail-open) caller={caller} mode={mode} err={type(exc).__name__}")
+        except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:
+            _incomplete(caller, mode, type(exc).__name__)
             return
 
         if resp.status_code == 413:
@@ -211,12 +226,8 @@ class StreamlineGuardCallback(CustomLogger):
                 },
             )
 
-        if resp.status_code >= 500:
-            _log(f"server-5xx (fail-open) caller={caller} mode={mode} status={resp.status_code}")
-            return
-
         if resp.status_code != 200 or len(resp.content) > MAX_GUARD_RESP_BYTES:
-            _log(f"unexpected status={resp.status_code} caller={caller} mode={mode}")
+            _incomplete(caller, mode, f"status={resp.status_code} bytes={len(resp.content)}")
             return
 
         try:
@@ -224,15 +235,18 @@ class StreamlineGuardCallback(CustomLogger):
             verdict = str(result.get("verdict") or "").strip().lower()
             score = float(result.get("score", 0.0))
             if not math.isfinite(score) or not (0.0 <= score <= 1.0):
-                return
+                raise ValueError("invalid score")
+            if GUARD_FAIL_CLOSED and (verdict not in ("safe", "flag", "block")
+                                      or type(result.get("score")) not in (int, float)):
+                raise ValueError("missing or invalid scan decision")
             category = str(result.get("category") or "unknown")[:64]
-        except Exception:
-            _log(f"invalid guard JSON (fail-open) caller={caller}")
+        except (AttributeError, TypeError, ValueError, OverflowError, RecursionError):
+            _incomplete(caller, mode, "invalid response")
             return
 
         try:
             latency_ms = float(result.get("latency_ms") or 0.0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             latency_ms = 0.0
 
         if verdict == "block" or score >= GUARD_BLOCK_THRESHOLD:
@@ -253,9 +267,25 @@ class StreamlineGuardCallback(CustomLogger):
                 },
             )
 
+        if GUARD_FAIL_CLOSED:
+            count = result.get("chunks_scanned")
+            total = result.get("total_chunks")
+            if (type(count) is not int or type(total) is not int or count < 1 or count != total
+                    or result.get("early_stopped") is not False):
+                _incomplete(caller, mode, "incomplete coverage")
+
         if verdict == "flag" or score >= GUARD_FLAG_THRESHOLD:
+            review = result.get("injection_review")
+            other = review.get("score") if isinstance(review, dict) else None
+            extra = ""
+            if type(other) in (int, float) and 0 <= other <= 1:
+                extra = f" review={other:.4f}"
+            wolf = review.get("wolf") if isinstance(review, dict) else None
+            value = wolf.get("score") if isinstance(wolf, dict) else None
+            if type(value) in (int, float) and 0 <= value <= 1:
+                extra += f" wolf={value:.4f}"
             _log(
-                f"FLAG caller={caller} mode={mode} score={score:.4f} category={category} latency_ms={latency_ms:.1f}"
+                f"FLAG caller={caller} mode={mode} score={score:.4f}{extra} category={category} latency_ms={latency_ms:.1f}"
             )
 
     async def async_pre_call_hook(
@@ -265,7 +295,7 @@ class StreamlineGuardCallback(CustomLogger):
         data: dict[str, Any],
         call_type: Any,
     ) -> dict[str, Any]:
-        if not GUARD_URL:
+        if not GUARD_URL and not GUARD_FAIL_CLOSED:
             return data
         raw_ct = getattr(call_type, "value", call_type)
         ct = str(raw_ct or "").strip().lower()
@@ -277,6 +307,9 @@ class StreamlineGuardCallback(CustomLogger):
             return data
 
         caller = getattr(user_api_key_dict, "user_id", None) or "unknown"
+        if not GUARD_URL:
+            _incomplete(caller, segments[0][0], "no guard URL")
+            return data
         async with httpx.AsyncClient(
             timeout=GUARD_TIMEOUT_SECS,
             follow_redirects=False,

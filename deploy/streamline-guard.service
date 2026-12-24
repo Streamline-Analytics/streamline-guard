@@ -10,9 +10,9 @@ Type=simple
 #   STREAMLINE_GUARD_HOST=100.x.y.z,192.168.x.y
 #   STREAMLINE_GUARD_AUDIT_LOG=/home/<user>/.local/share/streamline-guard/audit.jsonl
 #   STREAMLINE_GUARD_API_KEY=<strong-random-token>
-# Optional scan-only memory profile and prewarm lengths
+# Optional scan-only memory profile and chat prewarm lengths for GB10
 #   STREAMLINE_GUARD_MAX_SEQ_LEN=4096
-#   STREAMLINE_GUARD_WARMUP=128,384,2252
+#   STREAMLINE_GUARD_WARMUP=128,320,384,2252
 ExecStart=%h/.local/bin/streamline-guard --model-dir %h/models/nemotron-3.5-decision-8b-nvfp4 serve --port 18960
 Restart=on-failure
 RestartSec=5

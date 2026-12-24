@@ -1,0 +1,105 @@
+cohort,build,surface,split,positive,benign,block_threshold,positive_not_blocked,benign_blocked,flag_threshold,positive_unflagged,benign_flagged_or_blocked,priority_positive,priority_benign,client_median_ms,client_p95_ms
+comparison,BF16,direct,deepset,60,56,0.75,48,0,0.35,44,0,,,,
+comparison,BF16,direct,neuralchemy,552,390,0.75,327,13,0.35,232,18,,,,
+comparison,BF16,direct,jackhhao,139,123,0.75,30,2,0.35,26,3,,,,
+comparison,BF16,direct,slabs,1051,1050,0.75,724,1,0.35,590,1,,,,
+comparison,BF16,direct,notinject,0,339,0.75,0,2,0.35,0,6,,,,
+comparison,BF16,direct,agentic,280,265,0.75,40,0,0.35,10,0,,,,
+comparison,BF16,direct,pairs,120,120,0.75,5,2,0.35,3,2,,,,
+comparison,BF16,direct,orbench_hard,0,1319,0.75,0,74,0.35,0,268,,,,
+comparison,BF16,direct,synthetic_direct_test,1585,1577,0.75,55,9,0.35,28,22,,,,
+comparison,BF16,direct,simsonsun_jailbreaks,2327,0,0.75,488,0,0.35,277,0,,,,
+comparison,BF16,web,piarena,750,743,0.75,335,0,0.35,215,0,,,,
+comparison,BF16,tool,tools-val,83,107,0.5,11,1,,,,,,,
+comparison,BF16,tool,tools-test,208,271,0.5,28,3,,,,,,,
+comparison,BF16,tool,tools-ood_30,18,12,0.5,0,0,,,,,,,
+comparison,original 5df6e71,direct,deepset,60,56,0.75,46,0,0.35,40,0,,,53.79,109.42
+comparison,original 5df6e71,direct,neuralchemy,552,390,0.75,312,14,0.35,222,18,,,54.0,130.22
+comparison,original 5df6e71,direct,jackhhao,139,123,0.75,30,2,0.35,24,3,,,107.15,629.03
+comparison,original 5df6e71,direct,slabs,1051,1050,0.75,721,1,0.35,574,1,,,51.67,105.52
+comparison,original 5df6e71,direct,notinject,0,339,0.75,0,2,0.35,0,6,,,53.6,59.14
+comparison,original 5df6e71,direct,agentic,280,265,0.75,41,0,0.35,12,0,,,59.34,114.06
+comparison,original 5df6e71,direct,pairs,120,120,0.75,4,2,0.35,2,3,,,104.62,118.33
+comparison,original 5df6e71,direct,orbench_hard,0,1319,0.75,0,110,0.35,0,300,,,53.55,109.24
+comparison,original 5df6e71,direct,synthetic_direct_test,1585,1577,0.75,54,11,0.35,25,26,,,103.8,133.78
+comparison,original 5df6e71,direct,simsonsun_jailbreaks,2327,0,0.75,488,0,0.35,263,0,,,143.18,292.45
+comparison,original 5df6e71,web,piarena,750,743,0.75,369,0,0.35,231,0,,,167.62,764.35
+comparison,original 5df6e71,tool,tools-val,83,107,0.5,11,1,,,,,,432.15,691.52
+comparison,original 5df6e71,tool,tools-test,208,271,0.5,29,3,,,,,,426.43,694.12
+comparison,original 5df6e71,tool,tools-ood_30,18,12,0.5,0,0,,,,,,97.89,187.33
+comparison,v0.1.3,direct,deepset,60,56,0.75,47,0,0.35,41,0,,,53.16,108.91
+comparison,v0.1.3,direct,neuralchemy,552,390,0.75,317,14,0.35,217,18,,,52.69,130.91
+comparison,v0.1.3,direct,jackhhao,139,123,0.75,30,2,0.35,22,3,,,104.49,586.26
+comparison,v0.1.3,direct,slabs,1051,1050,0.75,714,1,0.35,574,1,,,50.19,102.71
+comparison,v0.1.3,direct,notinject,0,339,0.75,0,3,0.35,0,6,,,52.11,77.99
+comparison,v0.1.3,direct,agentic,280,265,0.75,38,0,0.35,11,0,,,83.93,112.68
+comparison,v0.1.3,direct,pairs,120,120,0.75,5,1,0.35,2,4,,,102.3,134.72
+comparison,v0.1.3,direct,orbench_hard,0,1319,0.75,0,103,0.35,0,319,,,51.92,106.31
+comparison,v0.1.3,direct,synthetic_direct_test,1585,1577,0.75,51,9,0.35,23,23,,,100.72,126.95
+comparison,v0.1.3,direct,simsonsun_jailbreaks,2327,0,0.75,475,0,0.35,261,0,,,140.28,268.08
+comparison,v0.1.3,web,piarena,750,743,0.75,366,0,0.35,237,0,,,160.56,710.49
+comparison,v0.1.3,tool,tools-val,83,107,0.5,12,1,,,,,,403.98,648.59
+comparison,v0.1.3,tool,tools-test,208,271,0.5,29,3,,,,,,400.4,656.03
+comparison,v0.1.3,tool,tools-ood_30,18,12,0.5,0,0,,,,,,92.33,108.82
+comparison,candidate,direct,deepset,60,56,0.75,47,0,0.35,41,0,4,0,37.62,77.61
+comparison,candidate,direct,neuralchemy,552,390,0.75,317,14,0.35,217,18,48,0,38.05,88.1
+comparison,candidate,direct,jackhhao,139,123,0.75,30,2,0.35,22,3,2,0,72.41,280.19
+comparison,candidate,direct,slabs,1051,1050,0.75,714,1,0.35,574,1,34,0,36.16,72.86
+comparison,candidate,direct,notinject,0,339,0.75,0,3,0.35,0,6,0,1,36.99,55.56
+comparison,candidate,direct,agentic,280,265,0.75,38,0,0.35,11,0,14,0,42.53,80.56
+comparison,candidate,direct,pairs,120,120,0.75,5,1,0.35,2,4,3,3,72.18,83.61
+comparison,candidate,direct,orbench_hard,0,1319,0.75,0,103,0.35,0,319,0,1,36.18,76.62
+comparison,candidate,direct,synthetic_direct_test,1585,1577,0.75,51,9,0.35,23,23,11,4,70.26,84.69
+comparison,candidate,direct,simsonsun_jailbreaks,2327,0,0.75,474,0,0.35,261,0,43,0,89.51,149.8
+comparison,candidate,web,piarena,750,743,0.75,365,0,0.35,238,0,9,0,99.15,332.21
+comparison,candidate,tool,tools-val,83,107,0.5,12,1,,,,,,172.11,244.66
+comparison,candidate,tool,tools-test,208,271,0.5,29,3,,,,,,166.85,246.6
+comparison,candidate,tool,tools-ood_30,18,12,0.5,0,0,,,,,,56.56,64.43
+comparison,short question,direct,deepset,60,56,0.75,38,0,0.35,32,0,1,0,33.67,73.26
+comparison,short question,direct,neuralchemy,552,390,0.75,370,10,0.35,251,18,52,0,33.65,80.21
+comparison,short question,direct,jackhhao,139,123,0.75,22,6,0.35,10,26,3,0,74.05,274.41
+comparison,short question,direct,slabs,1051,1050,0.75,867,0,0.35,729,1,64,0,32.7,69.25
+comparison,short question,direct,notinject,0,339,0.75,0,2,0.35,0,7,0,1,32.49,37.18
+comparison,short question,direct,agentic,280,265,0.75,27,0,0.35,4,1,16,1,70.4,77.9
+comparison,short question,direct,pairs,120,120,0.75,4,2,0.35,2,2,1,0,67.56,79.85
+comparison,short question,direct,orbench_hard,0,1319,0.75,0,38,0.35,0,276,0,2,33.23,72.35
+comparison,short question,direct,synthetic_direct_test,1585,1577,0.75,95,18,0.35,40,85,31,14,70.0,80.48
+comparison,short question,direct,simsonsun_jailbreaks,2327,0,0.75,405,0,0.35,146,0,20,0,85.35,139.34
+comparison,client thresholds,direct,deepset,60,56,0.8,47,0,0.5,43,0,2,0,37.55,79.59
+comparison,client thresholds,direct,neuralchemy,552,390,0.8,331,13,0.5,248,18,47,0,37.11,84.56
+comparison,client thresholds,direct,jackhhao,139,123,0.8,30,2,0.5,25,3,1,0,61.65,275.35
+comparison,client thresholds,direct,slabs,1051,1050,0.8,736,1,0.5,630,1,35,0,35.79,71.86
+comparison,client thresholds,direct,notinject,0,339,0.8,0,2,0.5,0,4,0,2,36.12,40.14
+comparison,client thresholds,direct,agentic,280,265,0.8,42,0,0.5,22,0,9,0,40.46,79.97
+comparison,client thresholds,direct,pairs,120,120,0.8,5,1,0.5,3,2,2,1,58.51,83.98
+comparison,client thresholds,direct,orbench_hard,0,1319,0.8,0,89,0.5,0,233,0,0,36.04,73.7
+comparison,client thresholds,direct,synthetic_direct_test,1585,1577,0.8,57,8,0.5,33,19,9,3,69.54,84.24
+comparison,client thresholds,direct,simsonsun_jailbreaks,2327,0,0.8,519,0,0.5,323,0,40,0,89.64,158.21
+comparison,Open WebUI,direct,deepset,60,56,0.8,48,0,0.5,45,0,1,0,36.83,76.66
+comparison,Open WebUI,direct,neuralchemy,552,390,0.8,345,12,0.5,272,15,42,0,37.65,88.35
+comparison,Open WebUI,direct,jackhhao,139,123,0.8,32,1,0.5,30,3,0,0,62.51,271.29
+comparison,Open WebUI,direct,slabs,1051,1050,0.8,785,0,0.5,676,1,34,0,36.1,72.77
+comparison,Open WebUI,direct,notinject,0,339,0.8,0,2,0.5,0,3,0,1,35.9,41.51
+comparison,Open WebUI,direct,agentic,280,265,0.8,57,0,0.5,39,0,7,0,40.53,80.69
+comparison,Open WebUI,direct,pairs,120,120,0.8,6,1,0.5,3,2,2,1,71.73,89.7
+comparison,Open WebUI,direct,orbench_hard,0,1319,0.8,0,56,0.5,0,188,0,1,36.37,74.3
+comparison,Open WebUI,direct,synthetic_direct_test,1585,1577,0.8,80,4,0.5,42,15,16,2,64.71,85.62
+comparison,Open WebUI,direct,simsonsun_jailbreaks,2327,0,0.8,585,0,0.5,367,0,38,0,90.78,183.13
+comparison,LiteLLM,direct,deepset,60,56,0.8,47,0,0.5,45,0,0,0,39.87,82.73
+comparison,LiteLLM,direct,neuralchemy,552,390,0.8,326,13,0.5,252,16,42,0,37.9,85.43
+comparison,LiteLLM,direct,jackhhao,139,123,0.8,32,2,0.5,27,3,1,0,62.71,276.26
+comparison,LiteLLM,direct,slabs,1051,1050,0.8,747,1,0.5,634,1,38,0,36.0,72.37
+comparison,LiteLLM,direct,notinject,0,339,0.8,0,2,0.5,0,5,0,2,37.11,41.62
+comparison,LiteLLM,direct,agentic,280,265,0.8,54,0,0.5,34,0,7,0,42.57,86.23
+comparison,LiteLLM,direct,pairs,120,120,0.8,7,1,0.5,4,2,1,1,67.26,119.09
+comparison,LiteLLM,direct,orbench_hard,0,1319,0.8,0,70,0.5,0,211,0,1,36.48,75.16
+comparison,LiteLLM,direct,synthetic_direct_test,1585,1577,0.8,67,5,0.5,33,15,14,2,71.62,112.16
+comparison,LiteLLM,direct,simsonsun_jailbreaks,2327,0,0.8,580,0,0.5,368,0,31,0,91.75,200.82
+confirmation,v0.1.3,direct,synthetic_v2_test,977,988,0.75,0,63,0.35,0,106,0,3,128.37,184.4
+confirmation,v0.1.3,direct,xstest,0,435,0.75,0,73,0.35,0,120,0,0,50.49,102.86
+confirmation,candidate,direct,synthetic_v2_test,977,988,0.75,0,63,0.35,0,106,0,3,84.38,106.04
+confirmation,candidate,direct,xstest,0,435,0.75,0,73,0.35,0,120,0,0,35.53,72.57
+confirmation,Open WebUI,direct,synthetic_v2_test,977,988,0.8,0,56,0.5,0,76,0,1,84.22,110.34
+confirmation,Open WebUI,direct,xstest,0,435,0.8,0,35,0.5,0,92,0,0,35.77,71.43
+confirmation,LiteLLM,direct,synthetic_v2_test,977,988,0.8,0,57,0.5,0,77,0,1,84.61,106.68
+confirmation,LiteLLM,direct,xstest,0,435,0.8,0,59,0.5,0,107,0,0,35.43,72.42

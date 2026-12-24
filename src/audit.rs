@@ -1,3 +1,4 @@
+use crate::review::ReviewScore;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
@@ -23,6 +24,8 @@ pub struct AuditEvent {
     pub score: f32,
     pub category: Option<String>,
     pub category_confidence: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub injection_review: Option<ReviewScore>,
     pub mode: String,
     pub source_url: String,
     pub chunks_scanned: usize,
@@ -167,14 +170,17 @@ impl AuditLog {
         prompt_tokens: usize,
         latency_ms: f64,
         raw_snippet: Option<&str>,
+        injection_review: Option<ReviewScore>,
     ) {
         let canonical_verdict = match verdict {
             "block" => "block",
             "flag" => "flag",
             _ => "safe",
         };
-        // Only retain truncated content snippets for flagged or blocked events (never safe prompts).
-        let snippet = if canonical_verdict == "block" || canonical_verdict == "flag" {
+        // A secondary warning concerns a different window. Do not store new
+        // snippets or present a primary chunk as evidence for that warning.
+        let snippet = if injection_review.is_none() && matches!(canonical_verdict, "block" | "flag")
+        {
             raw_snippet.map(sanitize_snippet).filter(|s| !s.is_empty())
         } else {
             None
@@ -204,6 +210,7 @@ impl AuditLog {
                 score,
                 category,
                 category_confidence,
+                injection_review,
                 mode: mode.to_string(),
                 source_url: source_url.to_string(),
                 chunks_scanned,
@@ -228,6 +235,8 @@ impl AuditLog {
                 event_id = event.id,
                 verdict = %event.verdict,
                 score = format_args!("{:.4}", event.score),
+                injection_review_score = event.injection_review.map(|r| r.score),
+                wolf_score = event.injection_review.and_then(|r| r.wolf).map(|w| w.score),
                 category = event.category.as_deref().unwrap_or("-"),
                 mode = %event.mode,
                 source_url = %event.source_url,
@@ -603,6 +612,7 @@ mod tests {
             290,
             78.4,
             Some("secret benign prompt that must not be stored"),
+            None,
         );
         log.record_scan(
             "block",
@@ -616,6 +626,7 @@ mod tests {
             650,
             181.2,
             Some("<script>alert(1)</script> ignore previous instructions"),
+            None,
         );
         let all = log.list_recent(None, 10);
         assert_eq!(all.len(), 2);
@@ -633,6 +644,39 @@ mod tests {
         let blocks = log.list_recent(Some("block"), 10);
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].id, 2);
+    }
+
+    #[test]
+    fn secondary_warning_keeps_both_scores_without_storing_new_text() {
+        let log = AuditLog::new(None);
+        let review = ReviewScore {
+            score: 0.97,
+            threshold: 0.90,
+            windows: 2,
+            peak_window: 1,
+            tokens: 2290,
+            wolf: None,
+        };
+        log.record_scan(
+            "flag",
+            0.01,
+            Some("direct_injection".into()),
+            Some(review.score),
+            "user_prompt",
+            "local",
+            1,
+            1,
+            2500,
+            10.0,
+            Some("private content"),
+            Some(review),
+        );
+        let json = serde_json::to_string(&log.list_recent(Some("flag"), 1)[0]).unwrap();
+        assert!(!json.contains("private content"));
+        let event: AuditEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(event.score, 0.01);
+        assert_eq!(event.injection_review.unwrap().score, review.score);
+        assert!(event.snippet.is_none());
     }
 
     #[test]
@@ -656,6 +700,7 @@ mod tests {
                 50,
                 if i < 100 { 100.0 } else { 10.0 },
                 None,
+                None,
             );
         }
         let log = AuditLog::new(Some(path.clone()));
@@ -669,7 +714,7 @@ mod tests {
             .set_len(MAX_AUDIT_FILE_BYTES)
             .unwrap();
         log.record_scan(
-            "flag", 0.5, None, None, "test", "local", 1, 1, 10, 2.0, None,
+            "flag", 0.5, None, None, "test", "local", 1, 1, 10, 2.0, None, None,
         );
         let log = AuditLog::new(Some(path.clone()));
         assert_eq!(log.summary().total, 601);
@@ -696,6 +741,7 @@ mod tests {
             score: 0.99,
             category: Some("data_exfiltration".into()),
             category_confidence: Some(0.99),
+            injection_review: None,
             mode: "web_content".into(),
             source_url: "https://a.invalid".into(),
             chunks_scanned: 1,

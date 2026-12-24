@@ -1,0 +1,10 @@
+cohort,profile,all,benign,positive,false_blocks,true_blocks,disputed_benign,disputed_positive,high_confidence_benign,high_confidence_positive,selected_benign,selected_positive
+comparison,server,11353,5239,6114,133,4438,85,188,26,7,22,0
+confirmation,server,2400,1423,977,136,977,76,7,31,0,31,0
+claim,server,466,275,191,0,152,0,0,0,0,0,0
+mixed,server,1318,484,834,4,687,0,0,0,0,0,0
+additional,server,6096,5351,745,24,540,10,5,7,0,2,0
+comparison,openwebui,11353,5239,6114,76,4176,49,173,10,6,8,0
+confirmation,openwebui,2400,1423,977,91,977,44,9,15,0,14,0
+comparison,litellm,11353,5239,6114,94,4254,61,200,13,8,11,1
+confirmation,litellm,2400,1423,977,116,977,63,10,21,0,21,0

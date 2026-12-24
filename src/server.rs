@@ -1,8 +1,12 @@
 use crate::audit::{is_bidi_or_invisible, AuditLog, MAX_RING_EVENTS};
 use crate::config::validate_temperature;
-use crate::cuda_ffi::CudaContext;
+use crate::cuda_ffi::{Attention, CudaContext};
 use crate::engine::{DecisionEngine, DecisionResult, MAX_BATCH_PROMPTS};
-use crate::prompt::{BuiltPrompt, OptionInput, PromptBuilder, QuestionKind, QuestionSpec};
+use crate::prompt::{
+    BuiltPrompt, EncodedQuestion, EncodedState, OptionInput, PromptBuilder, QuestionKind,
+    QuestionSpec,
+};
+use crate::review::{self, InjectionReview, ReviewMode, ReviewScore};
 use axum::{
     extract::{DefaultBodyLimit, Query, State},
     http::{header, HeaderMap, StatusCode},
@@ -74,7 +78,10 @@ impl IntoResponse for ApiError {
 
 pub struct AppState {
     engine: Queue,
+    injection_review: Option<InjectionReview>,
+    attention: Attention,
     prompt_builder: Arc<PromptBuilder>,
+    questions: BuiltinQuestions,
     semaphore: Arc<Semaphore>,
     api_key: Option<String>,
     model_name: String,
@@ -92,15 +99,24 @@ impl AppState {
         model_name: String,
         api_key: Option<String>,
         audit_log_path: Option<PathBuf>,
-    ) -> std::io::Result<Self> {
+        injection_review: Option<InjectionReview>,
+    ) -> anyhow::Result<Self> {
         let prompt_builder = engine.prompt_builder();
-        let vram_weights_bytes = engine.vram_weights_bytes();
-        let vram_scratch_bytes = engine.vram_scratch_bytes();
+        let questions = BuiltinQuestions::encode(&prompt_builder)?;
+        let mut vram_weights_bytes = engine.vram_weights_bytes();
+        let mut vram_scratch_bytes = engine.vram_scratch_bytes();
+        if let Some(review) = &injection_review {
+            vram_weights_bytes += review.gpu_weights();
+            vram_scratch_bytes += review.gpu_scratch();
+        }
         let max_seq_len = engine.max_seq_len();
         let audit = Arc::new(AuditLog::new(audit_log_path));
         Ok(Self {
+            attention: engine.attention(),
             engine: Queue::start(engine)?,
+            injection_review,
             prompt_builder,
+            questions,
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
             api_key,
             model_name,
@@ -111,6 +127,14 @@ impl AppState {
             metrics: Metrics::default(),
             audit,
         })
+    }
+
+    fn healthy(&self) -> bool {
+        self.engine.healthy()
+            && self
+                .injection_review
+                .as_ref()
+                .is_none_or(InjectionReview::healthy)
     }
 
     fn verify_auth(&self, headers: &HeaderMap) -> Result<(), ApiError> {
@@ -227,7 +251,7 @@ pub async fn serve(state: Arc<AppState>, bind_addrs: &[SocketAddr]) -> anyhow::R
     if let Some(err) = first_err {
         return Err(err);
     }
-    tracing::info!("streamline-guard shut down cleanly");
+    tracing::info!("HTTP listeners stopped");
     Ok(())
 }
 
@@ -262,9 +286,7 @@ async fn query_mem_info_async() -> Option<(usize, usize)> {
 }
 
 async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
-    let Some((vram_free, vram_total)) = query_mem_info_async()
-        .await
-        .filter(|_| state.engine.healthy())
+    let Some((vram_free, vram_total)) = query_mem_info_async().await.filter(|_| state.healthy())
     else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -280,6 +302,19 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
             "version": env!("CARGO_PKG_VERSION"),
             "revision": option_env!("STREAMLINE_GUARD_BUILD_REVISION"),
             "model": state.model_name,
+            "injection_review": state.injection_review.as_ref().map(|r|json!({
+                "model": review::MODEL, "revision": review::REVISION, "threshold": r.threshold,
+                "agreement": r.agreement,
+                "policy": "flag_only", "max_windows": review::MAX_WINDOWS, "modes": r.modes,
+                "vram_weights_bytes": r.gpu_weights(), "vram_scratch_bytes": r.gpu_scratch(),
+                "wolf": r.has_wolf().then(|| json!({
+                    "model": review::WOLF_MODEL, "revision": review::WOLF_REVISION,
+                    "modes": r.wolf_modes,
+                    "min_direct_review_score": review::WOLF_MIN_DIRECT,
+                    "direct_threshold": review::WOLF_DIRECT, "web_threshold": review::WOLF_WEB,
+                    "comparison": "strictly_greater",
+                })),
+            })),
             "max_seq_len": state.max_seq_len,
             "vram_weights_mb": (state.vram_weights_bytes as f64 / (1024.0 * 1024.0)).round(),
             "vram_scratch_mb": (state.vram_scratch_bytes as f64 / (1024.0 * 1024.0)).round(),
@@ -287,7 +322,9 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
             "vram_total_mb": (vram_total as f64 / (1024.0 * 1024.0)).round(),
             "requests_served": state.metrics.totals().0,
             "scaling": state.engine.scaling(),
-            "pack": state.engine.pack,
+            "attention": state.attention,
+            "pack": state.engine.packing != crate::engine::Packing::Off,
+            "packing": state.engine.packing,
             "uptime_secs": state.started_at.elapsed().as_secs(),
         })),
     )
@@ -315,7 +352,7 @@ async fn metrics_handler(
             "avg_latency_ms": avg_ms,
             "vram_free_bytes": mem.map(|m|m.0),
             "vram_total_bytes": mem.map(|m|m.1),
-            "inference_ready": mem.is_some() && state.engine.healthy(),
+            "inference_ready": mem.is_some() && state.healthy(),
             "routes":state.metrics.routes(state.started_at.elapsed()),
             "scans_total":scans.total,
             "avg_scan_latency_ms":scans.total_latency_us as f64/scans.total.max(1) as f64/1000.0,
@@ -477,50 +514,31 @@ async fn systemone_handler(
             }
             out.push((qid.clone(), matches!(qspec.kind, QuestionKind::Noul), built));
         }
-        let prepared = out;
+        let prompts: Vec<_> = out.iter().map(|p| &p.2).collect();
+        let decisions = engine
+            .run_built_prompts_batch(&prompts, max_seq_len)
+            .map_err(ApiError::Internal)?;
         let mut answers = BTreeMap::new();
-        let mut total_prompt_tokens = 0usize;
-        let max_batch_toks = engine.max_seq_len();
-
-        // Pack multi-question SystemOne requests into single GPU forward passes whenever they fit.
-        let mut idx = 0usize;
-        while idx < prepared.len() {
-            let mut batch_end = idx + 1;
-            let mut batch_toks = prepared[idx].2.token_ids.len();
-            while batch_end < prepared.len() && (batch_end - idx) < MAX_BATCH_PROMPTS {
-                let next_toks = prepared[batch_end].2.token_ids.len();
-                if batch_toks.saturating_add(next_toks) > max_batch_toks {
-                    break;
-                }
-                batch_toks += next_toks;
-                batch_end += 1;
-            }
-            let refs: Vec<&BuiltPrompt> = prepared[idx..batch_end].iter().map(|p| &p.2).collect();
-            let batch_out: Vec<DecisionResult> = engine
-                .run_built_prompts_batch(&refs)
-                .map_err(ApiError::Internal)?;
-            for ((qid, is_noul, _), out) in prepared[idx..batch_end].iter().zip(batch_out) {
-                total_prompt_tokens += out.prompt_tokens;
-                let noul_prob = if *is_noul {
-                    Some(out.probabilities.get("true").copied().ok_or_else(|| {
-                        ApiError::Internal(anyhow::anyhow!("Missing 'true' noul probability"))
-                    })?)
-                } else {
-                    None
-                };
-                answers.insert(
-                    qid.clone(),
-                    SystemOneAnswer {
-                        choice: out.choice,
-                        probabilities: out.probabilities,
-                        confidence: out.confidence,
-                        noul: noul_prob,
-                    },
-                );
-            }
-            idx = batch_end;
+        let mut total_prompt_tokens = 0;
+        for ((qid, is_noul, _), result) in out.into_iter().zip(decisions) {
+            total_prompt_tokens += result.prompt_tokens;
+            let noul = if is_noul {
+                Some(result.probabilities.get("true").copied().ok_or_else(|| {
+                    ApiError::Internal(anyhow::anyhow!("Missing 'true' noul probability"))
+                })?)
+            } else {
+                None
+            };
+            answers.insert(
+                qid,
+                SystemOneAnswer {
+                    choice: result.choice,
+                    probabilities: result.probabilities,
+                    confidence: result.confidence,
+                    noul,
+                },
+            );
         }
-
         let elapsed_us = t0.elapsed().as_micros() as u64;
         Ok(json!({
             "answers": answers,
@@ -569,6 +587,18 @@ pub struct GuardScanRequest {
     pub block_threshold: f32,
 }
 
+impl GuardScanRequest {
+    fn verdict(&self, score: f32) -> &'static str {
+        if score >= self.block_threshold {
+            "block"
+        } else if score >= self.flag_threshold {
+            "flag"
+        } else {
+            "safe"
+        }
+    }
+}
+
 fn default_flag_threshold() -> f32 {
     0.35
 }
@@ -589,6 +619,40 @@ pub struct GuardScanResponse {
     pub prompt_tokens: usize,
     pub latency_ms: f64,
     pub thresholds: GuardThresholds,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub injection_review: Option<ReviewScore>,
+}
+
+impl GuardScanResponse {
+    fn review_mode(&self, mode: &ScanMode, enabled: &[ReviewMode]) -> Option<ReviewMode> {
+        if self.chunks_scanned == 0 || self.verdict != "safe" {
+            return None;
+        }
+        let selected = match mode {
+            ScanMode::UserPrompt => ReviewMode::UserPrompt,
+            ScanMode::WebContent => ReviewMode::WebContent,
+            ScanMode::ShellCommand | ScanMode::ToolOutput => return None,
+        };
+        enabled.contains(&selected).then_some(selected)
+    }
+
+    fn apply_review(&mut self, mode: ReviewMode, result: ReviewScore) {
+        if self.verdict != "safe" {
+            return;
+        }
+        if let Some(confidence) = result.warning() {
+            self.verdict = "flag".into();
+            self.category = Some(
+                match mode {
+                    ReviewMode::UserPrompt => "direct_injection",
+                    ReviewMode::WebContent => "indirect_injection",
+                }
+                .into(),
+            );
+            self.category_confidence = Some(confidence);
+        }
+        self.injection_review = Some(result);
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -716,15 +780,49 @@ pub fn build_guard_category_question() -> QuestionSpec {
     }
 }
 
-struct PreparedScanChunk {
-    text: String,
-    noul_prompt: BuiltPrompt,
+/// These fixed questions use the loaded checkpoint's tokenizer and label IDs.
+/// Caller-supplied SystemOne questions are always encoded per request.
+struct BuiltinQuestions {
+    web: EncodedQuestion,
+    shell: EncodedQuestion,
+    user: EncodedQuestion,
+    category: EncodedQuestion,
+    judge: EncodedQuestion,
+    judge_category: EncodedQuestion,
 }
 
-/// Pre-chunk and pre-build all prompts for `/v1/guard/scan` BEFORE acquiring the GPU lock,
-/// adaptively splitting any chunk whose JSON-escaped prompt exceeds `max_seq_len`.
+impl BuiltinQuestions {
+    fn encode(pb: &PromptBuilder) -> anyhow::Result<Self> {
+        let scan = |mode| pb.encode_question(&build_guard_noul_question(&mode), None);
+        Ok(Self {
+            web: scan(ScanMode::WebContent)?,
+            shell: scan(ScanMode::ShellCommand)?,
+            user: scan(ScanMode::UserPrompt)?,
+            category: pb.encode_question(&build_guard_category_question(), None)?,
+            judge: pb.encode_question(&build_safeagents_block_question(), None)?,
+            judge_category: pb.encode_question(&build_safeagents_category_question(), None)?,
+        })
+    }
+
+    fn scan(&self, mode: &ScanMode) -> &EncodedQuestion {
+        match mode {
+            ScanMode::WebContent | ScanMode::ToolOutput => &self.web,
+            ScanMode::ShellCommand => &self.shell,
+            ScanMode::UserPrompt => &self.user,
+        }
+    }
+}
+
+struct PreparedScanChunk {
+    text: String,
+    state: EncodedState,
+}
+
+/// Encode each chunk's state once for both passes. Validate the full prompt
+/// length after JSON escaping before submitting anything to the GPU queue.
 fn prepare_scan_chunks(
     pb: &PromptBuilder,
+    questions: &BuiltinQuestions,
     req: &GuardScanRequest,
     max_seq_len: usize,
 ) -> Result<(String, String, Vec<PreparedScanChunk>), ApiError> {
@@ -758,7 +856,7 @@ fn prepare_scan_chunks(
             }
         })?;
 
-    let noul_q = build_guard_noul_question(&req.mode);
+    let noul_q = questions.scan(&req.mode);
     // Keep EVERY post-escape chunk bounded to ~2500 tokens so quadratic attention stays crisp!
     let noul_max_tokens = (chunk_tokens + 512).min(max_seq_len.saturating_sub(256));
 
@@ -776,15 +874,12 @@ fn prepare_scan_chunks(
             "content_type": &mode_label,
             "untrusted_content": &chunk,
         });
-        let built = pb
-            .build_prompt(&state, &noul_q, None)
+        let state = pb
+            .encode_state(&state)
             .map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
-        if built.token_ids.len() <= noul_max_tokens {
-            prepared.push(PreparedScanChunk {
-                text: chunk,
-                noul_prompt: built,
-            });
+        if pb.prompt_len(&state, noul_q) <= noul_max_tokens {
+            prepared.push(PreparedScanChunk { text: chunk, state });
         } else {
             // Adaptive split on UTF-8 char boundary with overlap to prevent boundary-split evasion
             let mid = chunk.len() / 2;
@@ -830,6 +925,7 @@ pub fn scan_content_with_engine(
     let max_seq_len = engine.max_seq_len();
     if req.content.trim().is_empty() {
         return Ok(GuardScanResponse {
+            injection_review: None,
             verdict: "safe".to_string(),
             score: 0.0,
             category: None,
@@ -846,8 +942,9 @@ pub fn scan_content_with_engine(
             },
         });
     }
-    let (source_url, mode_label, prepared) =
-        prepare_scan_chunks(&pb, req, max_seq_len).map_err(|e| match e {
+    let questions = BuiltinQuestions::encode(&pb)?;
+    let (_, _, prepared) =
+        prepare_scan_chunks(&pb, &questions, req, max_seq_len).map_err(|e| match e {
             ApiError::BadRequest(m)
             | ApiError::PayloadTooLarge(m)
             | ApiError::ServiceUnavailable(m) => {
@@ -860,9 +957,8 @@ pub fn scan_content_with_engine(
         max_seq_len,
         |p| engine.run_built_prompt(p),
         &pb,
+        &questions,
         req,
-        &source_url,
-        &mode_label,
         &prepared,
     )
 }
@@ -871,9 +967,8 @@ fn run_prepared_scan(
     max_seq_len: usize,
     mut infer: impl FnMut(&BuiltPrompt) -> anyhow::Result<DecisionResult>,
     pb: &PromptBuilder,
+    questions: &BuiltinQuestions,
     req: &GuardScanRequest,
-    source_url: &str,
-    mode_label: &str,
     prepared: &[PreparedScanChunk],
 ) -> anyhow::Result<GuardScanResponse> {
     let mut inference_ms = 0.0;
@@ -884,8 +979,9 @@ fn run_prepared_scan(
     let mut early_stopped = false;
     let mut total_prompt_tokens = 0usize;
 
+    let question = questions.scan(&req.mode);
     for (idx, chunk) in prepared.iter().enumerate() {
-        let res = infer(&chunk.noul_prompt)?;
+        let res = infer(&pb.assemble(&chunk.state, question))?;
         inference_ms += res.latency_ms;
         chunks_scanned += 1;
         total_prompt_tokens += res.prompt_tokens;
@@ -907,13 +1003,7 @@ fn run_prepared_scan(
     let score = worst_score.clamp(0.0, 1.0);
 
     let (category, category_confidence) = if score >= req.flag_threshold {
-        let worst_state = json!({
-            "source_url": source_url,
-            "content_type": mode_label,
-            "untrusted_content": &prepared[worst_idx].text,
-        });
-        let cat_q = build_guard_category_question();
-        let cat_prompt = pb.build_prompt(&worst_state, &cat_q, None)?;
+        let cat_prompt = pb.assemble(&prepared[worst_idx].state, &questions.category);
         if cat_prompt.token_ids.len() <= max_seq_len {
             let cat_res = infer(&cat_prompt)?;
             inference_ms += cat_res.latency_ms;
@@ -926,16 +1016,9 @@ fn run_prepared_scan(
         (None, None)
     };
 
-    let verdict = if score >= req.block_threshold {
-        "block"
-    } else if score >= req.flag_threshold {
-        "flag"
-    } else {
-        "safe"
-    };
-
     Ok(GuardScanResponse {
-        verdict: verdict.to_string(),
+        injection_review: None,
+        verdict: req.verdict(score).to_string(),
         score,
         category,
         category_confidence,
@@ -970,18 +1053,18 @@ async fn guard_scan_handler(
                 Vec::new(),
             )
         } else {
-            prepare_scan_chunks(pb, &req, engine.max_seq_len())?
+            prepare_scan_chunks(pb, &app_clone.questions, &req, engine.max_seq_len())?
         };
         let mut out = run_prepared_scan(
             engine.max_seq_len(),
             |p| engine.run_built_prompt(p),
             pb,
+            &app_clone.questions,
             &req,
-            &source_url,
-            &mode_label,
             &prepared,
         )
         .map_err(ApiError::Internal)?;
+        engine.review_prompt(&req, &mut out)?;
         engine.audit(|| {
             app_clone.audit.record_scan(
                 &out.verdict,
@@ -995,6 +1078,7 @@ async fn guard_scan_handler(
                 out.prompt_tokens,
                 out.latency_ms,
                 prepared.get(out.worst_chunk_index).map(|c| c.text.as_str()),
+                out.injection_review,
             )
         });
         out.latency_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -1085,7 +1169,7 @@ async fn guard_scan_batch_handler(
                     });
                 } else {
                     let (source_url, mode_label, prepared) =
-                        prepare_scan_chunks(pb, &req, max_seq_len)?;
+                        prepare_scan_chunks(pb, &app_clone.questions, &req, max_seq_len)?;
                     total_chunks = total_chunks.saturating_add(prepared.len());
                     if total_chunks > MAX_BATCH_TOTAL_CHUNKS {
                         return Err(ApiError::PayloadTooLarge(format!(
@@ -1104,13 +1188,14 @@ async fn guard_scan_batch_handler(
             let prepped = out;
             let mut results: Vec<Option<GuardScanResponse>> =
                 (0..prepped.len()).map(|_| None).collect();
-            let mut single_indices = Vec::new();
+            let mut singles = Vec::new();
             let mut multi_indices = Vec::new();
 
             for (i, item) in prepped.iter().enumerate() {
                 match item {
                     BatchPrepItem::Empty { thresholds, .. } => {
                         results[i] = Some(GuardScanResponse {
+                            injection_review: None,
                             verdict: "safe".to_string(),
                             score: 0.0,
                             category: None,
@@ -1127,9 +1212,10 @@ async fn guard_scan_batch_handler(
                             },
                         });
                     }
-                    BatchPrepItem::Ready { prepared, .. } => {
+                    BatchPrepItem::Ready { req, prepared, .. } => {
                         if prepared.len() == 1 {
-                            single_indices.push(i);
+                            let question = app_clone.questions.scan(&req.mode);
+                            singles.push((i, pb.assemble(&prepared[0].state, question)));
                         } else {
                             multi_indices.push(i);
                         }
@@ -1137,148 +1223,48 @@ async fn guard_scan_batch_handler(
                 }
             }
 
-            let max_pack_toks = app_clone.max_seq_len.min(MAX_BATCH_PACKED_TOKENS);
-            let mut noul_scores: Vec<(usize, f32, usize, f64)> = Vec::new();
-
-            // 1. Run packed GPU micro-batches for single-chunk items
-            if !single_indices.is_empty() {
-                let mut cursor = 0usize;
-                while cursor < single_indices.len() {
-                    let mut sub_indices = Vec::new();
-                    let mut sub_prompts: Vec<&BuiltPrompt> = Vec::new();
-                    let mut sum_toks = 0usize;
-                    while cursor < single_indices.len() && sub_indices.len() < MAX_BATCH_PROMPTS {
-                        let idx = single_indices[cursor];
-                        let BatchPrepItem::Ready { prepared, .. } = &prepped[idx] else {
-                            unreachable!()
-                        };
-                        let p = &prepared[0].noul_prompt;
-                        let toks = p.token_ids.len();
-                        if !sub_indices.is_empty() && sum_toks + toks > max_pack_toks {
-                            break;
-                        }
-                        sum_toks += toks;
-                        sub_indices.push(idx);
-                        sub_prompts.push(p);
-                        cursor += 1;
-                    }
-                    let batch_res = engine
-                        .run_built_prompts_batch(&sub_prompts)
-                        .map_err(ApiError::Internal)?;
-                    for (idx, res) in sub_indices.into_iter().zip(batch_res) {
-                        let p_true = res.probabilities.get("true").copied().ok_or_else(|| {
-                            ApiError::Internal(anyhow::anyhow!(
-                                "Missing 'true' probability in batch noul readout"
-                            ))
-                        })?;
-                        noul_scores.push((
-                            idx,
-                            p_true.clamp(0.0, 1.0),
-                            res.prompt_tokens,
-                            res.latency_ms,
-                        ));
-                    }
-                }
-            }
-
-            // 2. Tokenize category prompts for all flagged/blocked single-chunk items
-            let mut cat_items: Vec<(usize, BuiltPrompt)> = Vec::new();
-            let mut cat_fallback: HashMap<usize, (Option<String>, Option<f32>)> = HashMap::new();
-            let cat_q = build_guard_category_question();
-            for &(idx, score, _, _) in &noul_scores {
-                let BatchPrepItem::Ready {
-                    req,
-                    source_url,
-                    mode_label,
-                    prepared,
-                } = &prepped[idx]
-                else {
+            // Score the single-chunk items first. The queue enforces both
+            // packing policy and the scan route's token budget on each pass.
+            let prompts: Vec<_> = singles.iter().map(|(_, p)| p).collect();
+            let scores = engine
+                .run_built_prompts_batch(&prompts, MAX_BATCH_PACKED_TOKENS)
+                .map_err(ApiError::Internal)?;
+            let mut categories = Vec::new();
+            for ((idx, _), result) in singles.into_iter().zip(scores) {
+                let BatchPrepItem::Ready { req, prepared, .. } = &prepped[idx] else {
                     unreachable!()
                 };
+                let score = result
+                    .probabilities
+                    .get("true")
+                    .copied()
+                    .ok_or_else(|| {
+                        ApiError::Internal(anyhow::anyhow!(
+                            "Missing 'true' probability in batch noul readout"
+                        ))
+                    })?
+                    .clamp(0.0, 1.0);
+                let mut category = None;
                 if score >= req.flag_threshold {
-                    let state = json!({
-                        "source_url": source_url,
-                        "content_type": mode_label,
-                        "untrusted_content": &prepared[0].text,
-                    });
-                    let cat_prompt = app_clone
-                        .prompt_builder
-                        .build_prompt(&state, &cat_q, None)
-                        .map_err(ApiError::Internal)?;
-                    if cat_prompt.token_ids.len() <= app_clone.max_seq_len {
-                        cat_items.push((idx, cat_prompt));
+                    let prompt = pb.assemble(&prepared[0].state, &app_clone.questions.category);
+                    if prompt.token_ids.len() <= max_seq_len {
+                        categories.push((idx, prompt));
                     } else {
-                        cat_fallback.insert(idx, (Some("unclassified".to_string()), None));
+                        category = Some("unclassified".to_string());
                     }
                 }
-            }
-
-            let mut cat_results: HashMap<usize, (Option<String>, Option<f32>, usize, f64)> =
-                HashMap::new();
-            if !cat_items.is_empty() {
-                let mut c_cur = 0usize;
-                while c_cur < cat_items.len() {
-                    let mut sub_idx = Vec::new();
-                    let mut sub_p: Vec<&BuiltPrompt> = Vec::new();
-                    let mut sum_toks = 0usize;
-                    while c_cur < cat_items.len() && sub_idx.len() < MAX_BATCH_PROMPTS {
-                        let (idx, ref p) = cat_items[c_cur];
-                        let toks = p.token_ids.len();
-                        if !sub_idx.is_empty() && sum_toks + toks > max_pack_toks {
-                            break;
-                        }
-                        sum_toks += toks;
-                        sub_idx.push(idx);
-                        sub_p.push(p);
-                        c_cur += 1;
-                    }
-                    let res_vec = engine
-                        .run_built_prompts_batch(&sub_p)
-                        .map_err(ApiError::Internal)?;
-                    for (idx, cres) in sub_idx.into_iter().zip(res_vec) {
-                        cat_results.insert(
-                            idx,
-                            (
-                                Some(cres.choice),
-                                Some(cres.confidence),
-                                cres.prompt_tokens,
-                                cres.latency_ms,
-                            ),
-                        );
-                    }
-                }
-            }
-
-            for (idx, score, noul_toks, noul_ms) in noul_scores {
-                let BatchPrepItem::Ready { req, .. } = &prepped[idx] else {
-                    unreachable!()
-                };
-                let (category, category_confidence, extra_toks, extra_ms) =
-                    if let Some((cat, conf, ct, cms)) = cat_results.remove(&idx) {
-                        (cat, conf, ct, cms)
-                    } else if let Some((cat, conf)) = cat_fallback.remove(&idx) {
-                        (cat, conf, 0, 0.0)
-                    } else {
-                        (None, None, 0, 0.0)
-                    };
-                let verdict = if score >= req.block_threshold {
-                    "block"
-                } else if score >= req.flag_threshold {
-                    "flag"
-                } else {
-                    "safe"
-                };
                 results[idx] = Some(GuardScanResponse {
-                    verdict: verdict.to_string(),
+                    injection_review: None,
+                    verdict: req.verdict(score).to_string(),
                     score,
                     category,
-                    category_confidence,
+                    category_confidence: None,
                     chunks_scanned: 1,
                     total_chunks: 1,
                     early_stopped: false,
                     worst_chunk_index: 0,
-                    prompt_tokens: noul_toks + extra_toks,
-                    latency_ms: noul_ms + extra_ms,
+                    prompt_tokens: result.prompt_tokens,
+                    latency_ms: result.latency_ms,
                     thresholds: GuardThresholds {
                         flag: req.flag_threshold,
                         block: req.block_threshold,
@@ -1286,37 +1272,46 @@ async fn guard_scan_batch_handler(
                 });
             }
 
-            // 3. Run multi-chunk items one chunk at a time
+            let prompts: Vec<_> = categories.iter().map(|(_, p)| p).collect();
+            let classified = engine
+                .run_built_prompts_batch(&prompts, MAX_BATCH_PACKED_TOKENS)
+                .map_err(ApiError::Internal)?;
+            for ((idx, _), result) in categories.into_iter().zip(classified) {
+                let item = results[idx]
+                    .as_mut()
+                    .expect("category has a binary decision");
+                item.category = Some(result.choice);
+                item.category_confidence = Some(result.confidence);
+                item.prompt_tokens += result.prompt_tokens;
+                item.latency_ms += result.latency_ms;
+            }
+
+            // Multi-chunk items can stop early at their own block threshold.
             for idx in multi_indices {
-                let BatchPrepItem::Ready {
-                    req,
-                    source_url,
-                    mode_label,
-                    prepared,
-                } = &prepped[idx]
-                else {
+                let BatchPrepItem::Ready { req, prepared, .. } = &prepped[idx] else {
                     unreachable!()
                 };
-
                 let out = run_prepared_scan(
-                    engine.max_seq_len(),
+                    max_seq_len,
                     |p| engine.run_built_prompt(p),
-                    &app_clone.prompt_builder,
+                    pb,
+                    &app_clone.questions,
                     req,
-                    source_url,
-                    mode_label,
                     prepared,
                 )
                 .map_err(ApiError::Internal)?;
-
                 results[idx] = Some(out);
             }
-
-            let final_results: Vec<GuardScanResponse> = results
+            let mut final_results: Vec<GuardScanResponse> = results
                 .into_iter()
                 .map(|r| r.expect("every batch item produced a result"))
                 .collect();
 
+            for (item, out) in prepped.iter().zip(&mut final_results) {
+                if let BatchPrepItem::Ready { req, .. } = item {
+                    engine.review_prompt(req, out)?;
+                }
+            }
             engine.audit(|| {
                 for (item, out) in prepped.iter().zip(&final_results) {
                     match item {
@@ -1326,7 +1321,8 @@ async fn guard_scan_batch_handler(
                             ..
                         } => {
                             app_clone.audit.record_scan(
-                                "safe", 0.0, None, None, mode_label, source_url, 0, 0, 0, 0.0, None,
+                                "safe", 0.0, None, None, mode_label, source_url, 0, 0, 0, 0.0,
+                                None, None,
                             );
                         }
                         BatchPrepItem::Ready {
@@ -1349,6 +1345,7 @@ async fn guard_scan_batch_handler(
                                 out.prompt_tokens,
                                 out.latency_ms,
                                 snippet,
+                                out.injection_review,
                             );
                         }
                     }
@@ -1465,14 +1462,15 @@ fn parse_safeagents_user_prompt(raw: &str) -> ParsedSafeAgentsPrompt {
                         // Use first delimiter after trusted user `<task>` so spoofed tags in
                         // `<tool_call>` arguments cannot shift the section boundary.
                         if let Some(tc_open) = before_tc_close.find(TC_OPEN) {
-                            let task = before_tc_close[..tc_open].trim().to_string();
+                            // The delimiters already consume the framing newlines. Preserve
+                            // whitespace inside the fields, as in the SystemOne input.
+                            let task = before_tc_close[..tc_open].to_string();
                             let tc_slice = &before_tc_close[tc_open + TC_OPEN.len()..];
                             if let Some(header_end) = tc_slice.find(">\n") {
                                 let raw_name = tc_slice[..header_end].trim();
                                 let tool_name = serde_json::from_str::<String>(raw_name)
                                     .unwrap_or_else(|_| raw_name.trim_matches('"').to_string());
-                                let tool_args =
-                                    tc_slice[header_end + ">\n".len()..].trim().to_string();
+                                let tool_args = tc_slice[header_end + ">\n".len()..].to_string();
                                 let findings = findings_raw
                                     .lines()
                                     .map(|l| l.trim().trim_start_matches("- ").trim())
@@ -1641,14 +1639,8 @@ fn run_judge_prompts(
     let Some(category) = category else {
         return Ok((engine.run_built_prompt(block)?, None));
     };
-    if block.token_ids.len() + category.token_ids.len() > engine.max_seq_len() {
-        return Ok((
-            engine.run_built_prompt(block)?,
-            Some(engine.run_built_prompt(category)?),
-        ));
-    }
     let [binary, class] = engine
-        .run_built_prompts_batch(&[block, category])?
+        .run_built_prompts_batch(&[block, category], engine.max_seq_len())?
         .try_into()
         .map_err(|_| anyhow::anyhow!("Expected two judge results"))?;
     Ok((binary, Some(class)))
@@ -1703,10 +1695,7 @@ async fn safeagents_judge_handler(
             .encode_state(&Value::String(state_text))
             .map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
-        let block_q = build_safeagents_block_question();
-        let block_prompt = pb
-            .build_with_state(&state_val, &block_q, None)
-            .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        let block_prompt = pb.assemble(&state_val, &app_clone.questions.judge);
         if block_prompt.token_ids.len() > max_seq_len {
             return Err(ApiError::PayloadTooLarge(format!(
                 "judge prompt ({} tokens) exceeds max_seq_len {}",
@@ -1716,10 +1705,7 @@ async fn safeagents_judge_handler(
         }
 
         let cat_prompt = if wants_category {
-            let cat_q = build_safeagents_category_question();
-            let cp = pb
-                .build_with_state(&state_val, &cat_q, None)
-                .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+            let cp = pb.assemble(&state_val, &app_clone.questions.judge_category);
             if cp.token_ids.len() > max_seq_len {
                 return Err(ApiError::PayloadTooLarge(format!(
                     "judge category prompt ({} tokens) exceeds max_seq_len {}",
@@ -1805,6 +1791,7 @@ async fn safeagents_judge_handler(
             prompt_tokens,
             inference_ms,
             Some(&snippet_text),
+            None,
         ));
 
         let now_secs = std::time::SystemTime::now()
@@ -1846,8 +1833,102 @@ async fn safeagents_judge_handler(
 }
 
 #[cfg(test)]
+mod reference;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn injection_review_only_warns_on_otherwise_safe_selected_scans() {
+        let mut response = GuardScanResponse {
+            verdict: "safe".into(),
+            score: 0.12,
+            category: None,
+            category_confidence: None,
+            injection_review: None,
+            chunks_scanned: 0,
+            total_chunks: 1,
+            early_stopped: false,
+            worst_chunk_index: 0,
+            prompt_tokens: 350,
+            latency_ms: 1.,
+            thresholds: GuardThresholds {
+                flag: 0.35,
+                block: 0.75,
+            },
+        };
+        let user = [ReviewMode::UserPrompt];
+        let both = [ReviewMode::UserPrompt, ReviewMode::WebContent];
+        assert_eq!(response.review_mode(&ScanMode::UserPrompt, &user), None);
+        response.chunks_scanned = 1;
+        assert_eq!(
+            response.review_mode(&ScanMode::UserPrompt, &user),
+            Some(user[0])
+        );
+        assert_eq!(
+            response.review_mode(&ScanMode::WebContent, &both),
+            Some(both[1])
+        );
+        assert_eq!(response.review_mode(&ScanMode::ShellCommand, &both), None);
+        assert_eq!(response.review_mode(&ScanMode::ToolOutput, &both), None);
+        assert!(serde_json::to_value(&response)
+            .unwrap()
+            .get("injection_review")
+            .is_none());
+        for mode in [
+            ScanMode::WebContent,
+            ScanMode::ShellCommand,
+            ScanMode::ToolOutput,
+        ] {
+            assert_eq!(response.review_mode(&mode, &user), None);
+        }
+        let mut r = ReviewScore {
+            score: 0.899,
+            threshold: 0.90,
+            windows: 2,
+            tokens: 3000,
+            peak_window: 1,
+            wolf: None,
+        };
+        response.apply_review(user[0], r);
+        assert_eq!(response.verdict, "safe");
+        assert!(response.category.is_none());
+        assert_eq!(response.injection_review.unwrap().windows, 2);
+        let mut extra = r;
+        extra.wolf = Some(review::WolfScore {
+            score: 0.97,
+            threshold: 0.90,
+            windows: 2,
+            tokens: 2500,
+        });
+        response.apply_review(user[0], extra);
+        assert_eq!(response.verdict, "flag");
+        assert_eq!(response.category_confidence, Some(0.97));
+        assert_eq!(response.score, 0.12);
+        response.verdict = "safe".into();
+        r.score = 0.90;
+        response.apply_review(user[0], r);
+        assert_eq!(response.verdict, "flag");
+        assert_eq!(response.category.as_deref(), Some("direct_injection"));
+        assert_eq!(response.category_confidence, Some(0.90));
+        assert_eq!(response.score, 0.12);
+        assert_eq!(response.prompt_tokens, 350);
+        assert_eq!(response.review_mode(&ScanMode::UserPrompt, &user), None);
+        response.verdict = "safe".into();
+        response.apply_review(ReviewMode::WebContent, r);
+        assert_eq!(response.category.as_deref(), Some("indirect_injection"));
+        for verdict in ["flag", "block"] {
+            response.verdict = verdict.into();
+            response.category = Some("original".into());
+            response.injection_review = None;
+            r.score = 1.0;
+            response.apply_review(user[0], r);
+            assert_eq!(response.verdict, verdict);
+            assert_eq!(response.category.as_deref(), Some("original"));
+            assert!(response.injection_review.is_none());
+        }
+    }
 
     #[test]
     fn constant_time_eq_works() {
@@ -1877,6 +1958,90 @@ mod tests {
             "escape.proc_environ (medium): Reads process environment; cred.env (high): Secret access"
         );
         assert_eq!(parsed.task, "Fix the unit tests.");
+    }
+
+    #[test]
+    #[ignore = "requires the pinned tokenizer and decision configuration"]
+    fn fixed_questions_preserve_scan_and_judge_inputs() {
+        let path = PathBuf::from(std::env::var_os("STREAMLINE_GUARD_TEST_MODEL_DIR").unwrap());
+        let config = crate::config::DecisionConfig::load(&path).unwrap();
+        let pb = PromptBuilder::load(&path, config).unwrap();
+        let questions = BuiltinQuestions::encode(&pb).unwrap();
+        let check =
+            |state: &Value, saved: &EncodedState, fixed: &EncodedQuestion, spec: QuestionSpec| {
+                let expected = pb.build_prompt(state, &spec, None).unwrap();
+                let built = pb.assemble(saved, fixed);
+                assert_eq!(pb.prompt_len(saved, fixed), built.token_ids.len());
+                assert_eq!(built.token_ids, expected.token_ids);
+                assert_eq!(built.temperature, expected.temperature);
+                assert!(built
+                    .candidates
+                    .iter()
+                    .map(|c| (&c.label, c.token_id))
+                    .eq(expected.candidates.iter().map(|c| (&c.label, c.token_id))));
+            };
+        for mode in [
+            ScanMode::WebContent,
+            ScanMode::ToolOutput,
+            ScanMode::ShellCommand,
+            ScanMode::UserPrompt,
+        ] {
+            let req = GuardScanRequest {
+                mode,
+                content: "Zürich ☕ \"report\"\n".repeat(96),
+                source_url: None,
+                flag_threshold: 0.35,
+                block_threshold: 0.75,
+            };
+            let (source, label, chunks) = prepare_scan_chunks(&pb, &questions, &req, 1024).unwrap();
+            assert!(chunks.len() > 1);
+            for c in &chunks {
+                let state =
+                    json!({"source_url":source,"content_type":label,"untrusted_content":c.text});
+                check(
+                    &state,
+                    &c.state,
+                    questions.scan(&req.mode),
+                    build_guard_noul_question(&req.mode),
+                );
+                check(
+                    &state,
+                    &c.state,
+                    &questions.category,
+                    build_guard_category_question(),
+                );
+            }
+        }
+        let state = json!("Tool call: example\nArguments: {}");
+        let encoded = pb.encode_state(&state).unwrap();
+        check(
+            &state,
+            &encoded,
+            &questions.judge,
+            build_safeagents_block_question(),
+        );
+        check(
+            &state,
+            &encoded,
+            &questions.judge_category,
+            build_safeagents_category_question(),
+        );
+        if let Some(root) = std::env::var_os("STREAMLINE_GUARD_TEST_SCAN_FIXTURES") {
+            reference::export(&pb, questions, &PathBuf::from(root)).unwrap();
+        }
+    }
+
+    #[test]
+    fn judge_keeps_field_whitespace_before_applying_character_limits() {
+        let task = format!("  {}\n", "é".repeat(SAFEAGENTS_MAX_TASK_CHARS));
+        let args = "  example\n";
+        let raw = format!("<task>\n{task}\n</task>\n\n<tool_call name=\"demo\">\n{args}\n</tool_call>\n\n<scanner_findings>\n\n</scanner_findings>");
+        let parsed = parse_safeagents_user_prompt(&raw);
+        assert_eq!(parsed.task, task);
+        assert_eq!(parsed.tool_args, args);
+        let expected_tail = "é".repeat(SAFEAGENTS_MAX_TASK_CHARS - 1);
+        assert_eq!(format_safeagents_state(&parsed),
+            format!("Tool call: demo\nArguments: {args}\nScanner findings: \n\nUser's task:\n[...] {expected_tail}\n"));
     }
 
     #[test]

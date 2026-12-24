@@ -11,7 +11,9 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <new>
+#include <algorithm>
 #include <unordered_map>
+#include "attention.cuh"
 
 using namespace nvcuda;
 
@@ -84,112 +86,7 @@ __global__ void absmax_bf16_kernel(
     }
 }
 
-__global__ void quant_bf16_to_fp8_kernel(
-    const __nv_bfloat16* __restrict__ x,        // [seq_len, in_dim]
-    const uint32_t* __restrict__ absmax_bits,   // [1]
-    __nv_fp8_e4m3* __restrict__ out_fp8,        // [m_pad, in_dim]
-    float* __restrict__ out_act_scale,          // [1]
-    const int* __restrict__ d_seq_len,
-    int fixed_seq_len,
-    int m_pad,
-    int in_dim,
-    float input_scale
-) {
-    int seq_len = d_seq_len ? *d_seq_len : fixed_seq_len;
-    float absmax = input_scale > 0 ? 0.0f : __uint_as_float(*absmax_bits);
-    float scale = input_scale > 0 ? input_scale : isfinite(absmax) ? fmaxf(absmax / 448.0f, 1e-12f) : NAN;
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-        *out_act_scale = scale;
-    }
-    float inv_scale = 1.0f / scale;
-
-    int64_t active_numel = (int64_t)seq_len * in_dim;
-    int64_t total_numel = (int64_t)m_pad * in_dim;
-    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    int64_t stride = (int64_t)gridDim.x * blockDim.x;
-    __nv_fp8_e4m3 zero_fp8 = __nv_fp8_e4m3(0.0f);
-
-    for (int64_t i = idx; i < total_numel; i += stride) {
-        if (i < active_numel) {
-            float v = __bfloat162float(x[i]) * inv_scale;
-            out_fp8[i] = __nv_fp8_e4m3(v);
-        } else {
-            out_fp8[i] = zero_fp8;
-        }
-    }
-}
-
-__global__ void quant_bf16_to_nvfp4_swizzled_kernel(
-    const __nv_bfloat16* __restrict__ x,          // [seq_len, in_dim]
-    const uint32_t* __restrict__ absmax_bits,     // [1]
-    uint8_t* __restrict__ out_fp4,                // [m_pad, in_dim / 2]
-    __nv_fp8_e4m3* __restrict__ out_scales_sw,    // [m_pad, k_blocks_pad] swizzled 128x4
-    float* __restrict__ out_act_scale_2,          // [1]
-    const int* __restrict__ d_seq_len,
-    int fixed_seq_len,
-    int m_pad,
-    int in_dim,
-    float input_scale
-) {
-    int seq_len = d_seq_len ? *d_seq_len : fixed_seq_len;
-    float absmax = input_scale > 0 ? 0.0f : __uint_as_float(*absmax_bits);
-    float s2 = input_scale > 0 ? input_scale : isfinite(absmax) ? fmaxf(absmax / (6.0f * 448.0f), 1e-12f) : NAN;
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-        *out_act_scale_2 = s2;
-    }
-
-    int k_blocks = in_dim >> 4;
-    int k_blocks_pad = (k_blocks + 3) & ~3;
-    int half_in = in_dim >> 1;
-    int64_t total_blocks = (int64_t)m_pad * k_blocks_pad;
-
-    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    int64_t stride = (int64_t)gridDim.x * blockDim.x;
-    __nv_fp8_e4m3 zero_fp8 = __nv_fp8_e4m3(0.0f);
-
-    for (int64_t b_idx = idx; b_idx < total_blocks; b_idx += stride) {
-        int m = (int)(b_idx / k_blocks_pad);
-        int blk = (int)(b_idx % k_blocks_pad);
-        size_t sw_off = swizzled_scale_offset(m, blk, k_blocks_pad);
-
-        if (m >= seq_len || blk >= k_blocks) {
-            out_scales_sw[sw_off] = zero_fp8;
-            if (blk < k_blocks) {
-                uint8_t* dst = out_fp4 + (int64_t)m * half_in + blk * 8;
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) dst[j] = 0;
-            }
-            continue;
-        }
-
-        const __nv_bfloat16* src = x + (int64_t)m * in_dim + (blk << 4);
-        float vals[16];
-        float blk_max = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            float v = __bfloat162float(src[j]);
-            vals[j] = v;
-            float av = fabsf(v);
-            if (isnan(av) || av > blk_max) blk_max = av;
-        }
-
-        float raw_blk_scale = (isfinite(blk_max) && isfinite(s2))
-            ? fminf(blk_max / (6.0f * s2), 448.0f)
-            : NAN;
-        __nv_fp8_e4m3 blk_scale_fp8 = __nv_fp8_e4m3(raw_blk_scale);
-        out_scales_sw[sw_off] = blk_scale_fp8;
-
-        float eff_scale = (float)blk_scale_fp8 * s2;
-        float inv_eff = (eff_scale > 0.0f) ? (1.0f / eff_scale) : 0.0f;
-
-        uint8_t* dst = out_fp4 + (int64_t)m * half_in + blk * 8;
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            float2 pair = make_float2(vals[2 * j] * inv_eff, vals[2 * j + 1] * inv_eff);
-            dst[j] = (uint8_t)__nv_cvt_float2_to_fp4x2(pair, __NV_E2M1, cudaRoundNearest);
-        }
-    }
-}
+#include "quantize.cuh"
 
 __global__ void compute_nvfp4_alpha_beta_kernel(
     const float* __restrict__ d_act_scale_2,
@@ -211,6 +108,90 @@ __device__ __forceinline__ float warp_reduce_sum(float val) {
         val += __shfl_down_sync(0xffffffff, val, offset);
     }
     return val;
+}
+
+// Hold the 16 values owned by each thread across the normalization barrier.
+// This keeps the exact 256-thread reduction tree of the general kernel and
+// avoids loading the residual stream a second time. The output may alias delta.
+template <bool Residual>
+__device__ __forceinline__ void rmsnorm_row_4096(
+    __nv_bfloat16* __restrict__ x, const __nv_bfloat16* delta,
+    const __nv_bfloat16* __restrict__ w, __nv_bfloat16* row, float eps
+) {
+    const int t = threadIdx.x;
+    const int64_t base = (int64_t)blockIdx.x * 4096 + t;
+    float values[16], sum = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int64_t i = base + j * 256;
+        float v = __bfloat162float(x[i]);
+        if constexpr (Residual) {
+            const auto updated = __float2bfloat16(v + __bfloat162float(delta[i]));
+            x[i] = updated;
+            v = __bfloat162float(updated);
+        }
+        values[j] = v;
+        sum += v * v;
+    }
+    __shared__ float partial[8];
+    const int lane = t & 31;
+    const float warp_sum = warp_reduce_sum(sum);
+    if (lane == 0) partial[t >> 5] = warp_sum;
+    __syncthreads();
+    const float total = warp_reduce_sum(lane < 8 ? partial[lane] : 0.0f);
+    const float inv_rms = rsqrtf(__shfl_sync(0xffffffff, total, 0) / 4096.0f + eps);
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        row[t + j * 256] = __float2bfloat16(values[j] * inv_rms * __bfloat162float(w[t + j * 256]));
+    }
+}
+
+template <bool Residual>
+__global__ void rmsnorm_4096(
+    __nv_bfloat16* __restrict__ x, const __nv_bfloat16* delta,
+    const __nv_bfloat16* __restrict__ w, __nv_bfloat16* out,
+    const int* __restrict__ d_seq_len, float eps
+) {
+    if (d_seq_len && blockIdx.x >= *d_seq_len) return;
+    rmsnorm_row_4096<Residual>(x, delta, w, out + int64_t(blockIdx.x) * 4096, eps);
+}
+
+// A fused projection with a checkpoint scale has just one consumer for this
+// row. Keep the BF16 rounding and reduction order, then regroup 16 consecutive
+// values per thread in shared memory for the FP4 block or two FP8 vectors.
+template <bool FP4>
+__global__ void rmsnorm_quant_4096(
+    __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ delta,
+    const __nv_bfloat16* __restrict__ w, uint2* __restrict__ out,
+    __nv_fp8_e4m3* __restrict__ scales, float* __restrict__ out_scale,
+    const int* __restrict__ d_seq_len, int rows, float eps, float scale
+) {
+    const int row = blockIdx.x, t = threadIdx.x;
+    const int64_t block = int64_t(row) * 256 + t;
+    const size_t sw = swizzled_scale_offset(row, t, 256);
+    if (block == 0) *out_scale = scale;
+    if (row >= (d_seq_len ? *d_seq_len : rows)) {
+        if constexpr (FP4) {
+            out[block] = make_uint2(0, 0);
+            scales[sw] = __nv_fp8_e4m3(0.0f);
+        } else {
+            out[2 * block] = out[2 * block + 1] = make_uint2(0, 0);
+        }
+        return;
+    }
+    __shared__ __align__(16) __nv_bfloat16 norm[4096];
+    if (delta) rmsnorm_row_4096<true>(x, delta, w, norm, eps);
+    else rmsnorm_row_4096<false>(x, nullptr, w, norm, eps);
+    __syncthreads();
+    float values[16];
+    sg_quant::read_eight<false>(values, norm + t * 16, 0);
+    sg_quant::read_eight<false>(values + 8, norm + t * 16 + 8, 0);
+    if constexpr (FP4) {
+        out[block] = sg_quant::pack_fp4(values, scale, scales + sw);
+    } else {
+        out[2 * block] = sg_quant::pack_fp8(values, 1.0f / scale);
+        out[2 * block + 1] = sg_quant::pack_fp8(values + 8, 1.0f / scale);
+    }
 }
 
 __global__ void rmsnorm_fused_bf16_kernel(
@@ -299,6 +280,7 @@ __global__ void rmsnorm_fused_bf16_kernel(
 //    and fused QKV split + RoPE from packed [Q|K|V] GEMM output.
 // ---------------------------------------------------------------------------
 
+template <bool Decision>
 __global__ void split_qkv_yarn_rope_l4_kernel(
     const __nv_bfloat16* __restrict__ qkv,  // [total_tokens, (num_q_heads + 2*num_kv_heads) * head_dim]
     __nv_bfloat16* __restrict__ q_out,      // [total_tokens, num_q_heads * head_dim]
@@ -319,6 +301,11 @@ __global__ void split_qkv_yarn_rope_l4_kernel(
     int active_rows = d_seq_len ? *d_seq_len : fixed_seq_len;
     if (tok >= active_rows) return;
     int pos = d_pos_ids ? d_pos_ids[tok] : tok;
+    if constexpr (Decision) {
+        num_q_heads = 32;
+        num_kv_heads = 8;
+        head_dim = 128;
+    }
     int half = head_dim >> 1;
     int q_dim = num_q_heads * head_dim;
     int kv_dim = num_kv_heads * head_dim;
@@ -331,10 +318,13 @@ __global__ void split_qkv_yarn_rope_l4_kernel(
         q_scale = 1.0f + l4_beta * logf(1.0f + bucket);
     }
 
-    int qk_pairs = (num_q_heads + num_kv_heads) * half;
-    for (int p = threadIdx.x; p < qk_pairs; p += blockDim.x) {
+    // On the 32/8 head model, a 512-thread block rotates eight heads per
+    // step. Each lane can reuse the same sine and cosine for all five steps.
+    const int qk_pairs = (num_q_heads + num_kv_heads) * half;
+    const int stride = Decision ? 512 : int(blockDim.x);
+    for (int p = threadIdx.x; p < qk_pairs; p += stride) {
         int h = p / half;
-        int d = p % half;
+        int d = Decision ? (threadIdx.x & 63) : p % half;
         float angle = (float)pos * inv_freq[d];
         float c = cosf(angle) * mscale;
         float s = sinf(angle) * mscale;
@@ -794,9 +784,14 @@ struct CachedAlgo {
 struct SgCudaCtx {
     cublasLtHandle_t lt;
     cudaStream_t stream;
+    bool register_attention;
     std::unordered_map<AlgoKey, CachedAlgo, AlgoKeyHash> algo_cache;
     std::unordered_map<int, cudaGraphExec_t> graph_cache;
 };
+
+static bool is_graph_bucket(int m) {
+    return m > 0 && m <= 2304 && m % 64 == 0;
+}
 
 static int get_or_cache_algo(
     SgCudaCtx* ctx,
@@ -829,6 +824,16 @@ static int get_or_cache_algo(
         cublasLtMatmulPreferenceDestroy(pref);
         return 10000 + (int)st;
     }
+    // A split-K reduction can change BF16 rounding when the same rows are
+    // evaluated in another batch. Keep autotuning within single-pass GEMMs.
+    const uint32_t no_reduction = CUBLASLT_REDUCTION_SCHEME_NONE;
+    st = cublasLtMatmulPreferenceSetAttribute(
+        pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &no_reduction, sizeof(no_reduction)
+    );
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        cublasLtMatmulPreferenceDestroy(pref);
+        return 10000 + (int)st;
+    }
     constexpr int MAX_CANDIDATES = 16;
     cublasLtMatmulHeuristicResult_t heurs[MAX_CANDIDATES] = {};
     int ret_algos = 0;
@@ -849,9 +854,11 @@ static int get_or_cache_algo(
         return 10099;
     }
 
-    // Autotune top cuBLASLt heuristics on the target GPU (only when NOT inside CUDA Graph capture).
+    // Long eager inputs on GB10 paid hundreds of milliseconds per new size
+    // for little steady-state gain. Cache the first viable heuristic there.
+    const bool tune = !ctx->register_attention || is_graph_bucket(key.m_pad);
     cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    bool can_autotune = (ret_algos > 1)
+    bool can_autotune = tune && (ret_algos > 1)
         && (cudaStreamIsCapturing(ctx->stream, &cap_status) == cudaSuccess)
         && (cap_status == cudaStreamCaptureStatusNone);
     if (can_autotune) {
@@ -901,12 +908,6 @@ static int get_or_cache_algo(
     }
 
     // Keep CUDA Graph bucket heuristics pinned across eviction so capture never hits a miss.
-    auto is_graph_bucket = [](int m) -> bool {
-        return m == 128 || m == 256 || m == 384 || m == 512
-            || m == 640 || m == 768 || m == 896 || m == 1024
-            || m == 1280 || m == 1536 || m == 1792 || m == 2048
-            || m == 2176 || m == 2304;
-    };
     try {
         if (ctx->algo_cache.size() >= 1024) {
             for (auto iter = ctx->algo_cache.begin(); iter != ctx->algo_cache.end(); ) {
@@ -931,34 +932,47 @@ static int get_or_cache_algo(
 
 extern "C" {
 
-int sg_cuda_init(void** out_ctx) {
+int sg_cuda_init(void** out_ctx, int* attention) {
+    if (!attention || *attention < 0 || *attention > 2) return (int)cudaErrorInvalidValue;
     cudaError_t err = cudaSetDevice(0);
     if (err != cudaSuccess) return (int)err;
 
-    // Configure dynamic shared memory once at init (never inside CUDA Graph capture).
-    err = cudaFuncSetAttribute(
-        wmma_bidirectional_flash_attn_d128_kernel,
-        cudaFuncAttributeMaxDynamicSharedMemorySize,
-        (int)sizeof(WmmaAttnSmem)
-    );
-    if (err != cudaSuccess) return (int)err;
+    // 0 = auto. Only change the default for the device family tested on hardware.
+    if (*attention == 0) {
+        int major = 0, minor = 0;
+        err = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0);
+        if (err != cudaSuccess) return (int)err;
+        err = cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0);
+        if (err != cudaSuccess) return (int)err;
+        *attention = (major == 12 && minor == 1) ? 2 : 1;
+    }
+    bool use_mma = *attention == 2;
+    const void* kernel = use_mma ? (const void*)sg_attn::attention_d128<false>
+                                 : (const void*)wmma_bidirectional_flash_attn_d128_kernel;
+    const size_t dynamic_bytes = use_mma ? 0 : sizeof(WmmaAttnSmem);
+    if (!use_mma) {
+        err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                   (int)dynamic_bytes);
+        if (err != cudaSuccess) return (int)err;
+    }
 
     if (getenv("STREAMLINE_GUARD_PROFILE")) {
         cudaFuncAttributes attr{};
         int resident = 0;
-        err = cudaFuncGetAttributes(&attr, wmma_bidirectional_flash_attn_d128_kernel);
+        err = cudaFuncGetAttributes(&attr, kernel);
         if (err != cudaSuccess) return (int)err;
         err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-            &resident, wmma_bidirectional_flash_attn_d128_kernel, 128, sizeof(WmmaAttnSmem));
+            &resident, kernel, 128, dynamic_bytes);
         if (err != cudaSuccess) return (int)err;
-        fprintf(stderr, "WMMA shared_bytes=%zu registers_per_thread=%d local_bytes_per_thread=%zu max_blocks_per_sm=%d\n",
-            sizeof(WmmaAttnSmem), attr.numRegs, attr.localSizeBytes, resident);
+        fprintf(stderr, "%s shared_bytes=%zu registers_per_thread=%d local_bytes_per_thread=%zu max_blocks_per_sm=%d\n",
+            use_mma ? "MMA" : "WMMA", dynamic_bytes + attr.sharedSizeBytes, attr.numRegs, attr.localSizeBytes, resident);
     }
 
     SgCudaCtx* ctx = new (std::nothrow) SgCudaCtx();
     if (!ctx) return (int)cudaErrorMemoryAllocation;
     ctx->lt = nullptr;
     ctx->stream = nullptr;
+    ctx->register_attention = use_mma;
 
     err = cudaStreamCreateWithFlags(&ctx->stream, cudaStreamNonBlocking);
     if (err != cudaSuccess) {
@@ -1108,17 +1122,19 @@ int sg_quant_bf16_to_fp8(
     int seq_len,
     int m_pad,
     int in_dim,
-    int skip_absmax,
+    int source,
     float input_scale
 ) {
-    if (!raw_ctx || seq_len <= 0 || m_pad < seq_len || in_dim <= 0 || (m_pad & 15) != 0) {
+    if (!raw_ctx || seq_len <= 0 || m_pad < seq_len || in_dim <= 0 || (in_dim & 7) != 0
+            || (m_pad & 15) != 0 || source < sg_quant::Values || source > sg_quant::GateUp
+            || (source == sg_quant::GateUp && !(input_scale > 0.0f))) {
         return (int)cudaErrorInvalidValue;
     }
     SgCudaCtx* ctx = (SgCudaCtx*)raw_ctx;
     int64_t grid_numel = (int64_t)m_pad * in_dim;
     int threads = 256;
 
-    if (!skip_absmax && input_scale == 0.0f) {
+    if (source == sg_quant::Values && input_scale == 0.0f) {
         cudaError_t err = cudaMemsetAsync(d_absmax_bits, 0, sizeof(uint32_t), ctx->stream);
         if (err != cudaSuccess) return (int)err;
         int blocks1 = calc_grid_blocks(grid_numel, threads);
@@ -1130,11 +1146,12 @@ int sg_quant_bf16_to_fp8(
         if (err != cudaSuccess) return (int)err;
     }
 
-    int blocks2 = calc_grid_blocks(grid_numel, threads);
-    quant_bf16_to_fp8_kernel<<<blocks2, threads, 0, ctx->stream>>>(
+    dim3 grid((in_dim / 8 + threads - 1) / threads, std::min(m_pad, 65535));
+    auto kernel = source == sg_quant::GateUp ? sg_quant::fp8<true> : sg_quant::fp8<false>;
+    kernel<<<grid, threads, 0, ctx->stream>>>(
         (const __nv_bfloat16*)x_bf16,
         (const uint32_t*)d_absmax_bits,
-        (__nv_fp8_e4m3*)out_fp8,
+        (uint2*)out_fp8,
         (float*)out_act_scale,
         (const int*)d_seq_len,
         seq_len,
@@ -1156,16 +1173,18 @@ int sg_quant_bf16_to_nvfp4(
     int seq_len,
     int m_pad,
     int in_dim,
-    int skip_absmax,
+    int source,
     float input_scale
 ) {
-    if (!raw_ctx || seq_len <= 0 || m_pad < seq_len || in_dim < 64 || (in_dim & 63) != 0 || (m_pad & 127) != 0) {
+    if (!raw_ctx || seq_len <= 0 || m_pad < seq_len || in_dim < 64 || (in_dim & 63) != 0
+            || (m_pad & 127) != 0 || source < sg_quant::Values || source > sg_quant::GateUp
+            || (source == sg_quant::GateUp && !(input_scale > 0.0f))) {
         return (int)cudaErrorInvalidValue;
     }
     SgCudaCtx* ctx = (SgCudaCtx*)raw_ctx;
     int threads = 256;
 
-    if (!skip_absmax && input_scale == 0.0f) {
+    if (source == sg_quant::Values && input_scale == 0.0f) {
         cudaError_t err = cudaMemsetAsync(d_absmax_bits, 0, sizeof(uint32_t), ctx->stream);
         if (err != cudaSuccess) return (int)err;
         int64_t grid_numel = (int64_t)m_pad * in_dim;
@@ -1178,13 +1197,13 @@ int sg_quant_bf16_to_nvfp4(
         if (err != cudaSuccess) return (int)err;
     }
 
-    int k_blocks_pad = ((in_dim >> 4) + 3) & ~3;
-    int64_t total_blocks = (int64_t)m_pad * k_blocks_pad;
-    int blocks2 = calc_grid_blocks(total_blocks, threads);
-    quant_bf16_to_nvfp4_swizzled_kernel<<<blocks2, threads, 0, ctx->stream>>>(
+    threads = 128;
+    dim3 grid((in_dim / 16 + threads - 1) / threads, std::min(m_pad, 65535));
+    auto kernel = source == sg_quant::GateUp ? sg_quant::nvfp4<true> : sg_quant::nvfp4<false>;
+    kernel<<<grid, threads, 0, ctx->stream>>>(
         (const __nv_bfloat16*)x_bf16,
         (const uint32_t*)d_absmax_bits,
-        (uint8_t*)out_fp4,
+        (uint2*)out_fp4,
         (__nv_fp8_e4m3*)out_scales_sw,
         (float*)out_act_scale_2,
         (const int*)d_seq_len,
@@ -1291,7 +1310,7 @@ int sg_gemm_nvfp4_lt(
     void* workspace,
     size_t ws_bytes
 ) {
-    if (!raw_ctx || m_pad <= 0 || n <= 0 || k < 64 || (k & 63) != 0 || (m_pad & 127) != 0 || (n & 127) != 0) {
+    if (!raw_ctx || m_pad <= 0 || n <= 0 || k < 64 || (k & 63) != 0 || (m_pad & 63) != 0 || (n & 127) != 0) {
         return (int)cudaErrorInvalidValue;
     }
     SgCudaCtx* ctx = (SgCudaCtx*)raw_ctx;
@@ -1372,6 +1391,25 @@ cleanup:
     return rc;
 }
 
+// A scale matrix selects NVFP4. FP8 needs only the global activation scale.
+int sg_rmsnorm_quant_4096(
+    void* raw_ctx, void* x, const void* delta, const void* w,
+    void* out, void* scales, void* out_scale, const void* d_seq_len,
+    int rows, int m_pad, float eps, float scale
+) {
+    if (!raw_ctx || !x || !w || !out || !out_scale || rows <= 0 || rows > m_pad ||
+        m_pad % 128 != 0 || !isfinite(scale) || scale <= 0 || !isfinite(eps) || eps <= 0)
+        return (int)cudaErrorInvalidValue;
+    SgCudaCtx* ctx = (SgCudaCtx*)raw_ctx;
+    auto kernel = scales ? rmsnorm_quant_4096<true> : rmsnorm_quant_4096<false>;
+    kernel<<<m_pad, 256, 0, ctx->stream>>>(
+        (__nv_bfloat16*)x, (const __nv_bfloat16*)delta, (const __nv_bfloat16*)w,
+        (uint2*)out, (__nv_fp8_e4m3*)scales, (float*)out_scale,
+        (const int*)d_seq_len, rows, eps, scale
+    );
+    return (int)cudaGetLastError();
+}
+
 int sg_rmsnorm_fused_bf16(
     void* raw_ctx,
     void* x,
@@ -1386,6 +1424,14 @@ int sg_rmsnorm_fused_bf16(
 ) {
     if (!raw_ctx || grid_rows <= 0 || hidden_size <= 0) return (int)cudaErrorInvalidValue;
     SgCudaCtx* ctx = (SgCudaCtx*)raw_ctx;
+    if (hidden_size == 4096 && !out_absmax_bits) {
+        auto kernel = delta ? rmsnorm_4096<true> : rmsnorm_4096<false>;
+        kernel<<<grid_rows, 256, 0, ctx->stream>>>(
+            (__nv_bfloat16*)x, (const __nv_bfloat16*)delta, (const __nv_bfloat16*)w,
+            (__nv_bfloat16*)out, (const int*)d_seq_len, eps
+        );
+        return (int)cudaGetLastError();
+    }
     if (out_absmax_bits) {
         cudaError_t err = cudaMemsetAsync(out_absmax_bits, 0, sizeof(uint32_t), ctx->stream);
         if (err != cudaSuccess) return (int)err;
@@ -1426,8 +1472,9 @@ int sg_split_qkv_yarn_rope_l4(
         return (int)cudaErrorInvalidValue;
     }
     SgCudaCtx* ctx = (SgCudaCtx*)raw_ctx;
-    int threads = 256;
-    split_qkv_yarn_rope_l4_kernel<<<grid_rows, threads, 0, ctx->stream>>>(
+    const bool decision = num_q_heads == 32 && num_kv_heads == 8 && head_dim == 128;
+    auto kernel = decision ? split_qkv_yarn_rope_l4_kernel<true> : split_qkv_yarn_rope_l4_kernel<false>;
+    kernel<<<grid_rows, decision ? 512 : 256, 0, ctx->stream>>>(
         (const __nv_bfloat16*)qkv,
         (__nv_bfloat16*)q_out,
         (__nv_bfloat16*)k_out,
@@ -1496,13 +1543,36 @@ int sg_bidirectional_flash_attn(
     int fixed_seq_len,
     int num_q_heads,
     int num_kv_heads,
-    float sm_scale
+    float sm_scale,
+    const void* residual,
+    void* gathered,
+    int readouts
 ) {
     if (!raw_ctx || num_q_tiles <= 0 || fixed_seq_len <= 0 || num_q_heads <= 0 || num_kv_heads <= 0 || (num_q_heads % num_kv_heads) != 0) {
         return (int)cudaErrorInvalidValue;
     }
     SgCudaCtx* ctx = (SgCudaCtx*)raw_ctx;
-    dim3 grid(num_q_tiles, num_q_heads);
+    if (readouts < 0 || readouts > fixed_seq_len || (readouts > 1 && !d_seq_offsets)
+            || (readouts && (!ctx->register_attention || !residual || !gathered ||
+                             residual == gathered || gathered == out || residual == out))) {
+        return (int)cudaErrorInvalidValue;
+    }
+    dim3 grid(readouts ? readouts : num_q_tiles, num_q_heads);
+    if (ctx->register_attention) {
+        auto kernel = readouts ? sg_attn::attention_d128<true> : sg_attn::attention_d128<false>;
+        kernel<<<grid, 128, 0, ctx->stream>>>(
+            (const __nv_bfloat16*)q, (const __nv_bfloat16*)k, (const __nv_bfloat16*)v,
+            (__nv_bfloat16*)out, (const int*)d_seq_offsets, (const int*)d_tile_seq_idx,
+            (const int*)d_tile_q_offset, fixed_seq_len, num_q_heads, num_kv_heads, sm_scale);
+        if (readouts) {
+            cudaError_t err = cudaGetLastError();
+            if (err != cudaSuccess) return (int)err;
+            sg_attn::gather_residuals<<<readouts, 256, 0, ctx->stream>>>(
+                (const __nv_bfloat16*)residual, (__nv_bfloat16*)gathered,
+                (const int*)d_seq_offsets, fixed_seq_len, num_q_heads);
+        }
+        return (int)cudaGetLastError();
+    }
     wmma_bidirectional_flash_attn_d128_kernel<<<grid, 128, sizeof(WmmaAttnSmem), ctx->stream>>>(
         (const __nv_bfloat16*)q,
         (const __nv_bfloat16*)k,

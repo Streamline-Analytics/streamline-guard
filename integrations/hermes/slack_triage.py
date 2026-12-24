@@ -92,7 +92,12 @@ def triage_message(
     )
     with _OPENER.open(req, timeout=timeout) as resp:
         body = json.loads(resp.read(65_536).decode("utf-8"))
-    if not isinstance(body, dict) or not isinstance(body.get("answers"), dict):
+    answers = body.get("answers") if isinstance(body, dict) else None
+    if not isinstance(answers, dict) or not all(
+        isinstance(answers.get(name), dict)
+        and answers[name].get("choice") in question.get("options", ("true", "false"))
+        for name, question in questions.items()
+    ):
         raise ValueError("malformed /v1/systemone response")
     return body
 

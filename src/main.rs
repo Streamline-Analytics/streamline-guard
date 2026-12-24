@@ -3,12 +3,14 @@ mod config;
 mod cuda_ffi;
 mod engine;
 mod prompt;
+mod review;
 mod server;
 mod weights;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
-use engine::{DecisionEngine, Scaling};
+use cuda_ffi::Attention;
+use engine::{DecisionEngine, Packing, Scaling};
 use prompt::{OptionInput, QuestionKind, QuestionSpec};
 use serde_json::json;
 use server::{scan_content_with_engine, AppState, GuardScanRequest, ScanMode};
@@ -28,7 +30,7 @@ struct Cli {
     #[arg(long, env = "STREAMLINE_GUARD_MODEL_DIR")]
     model_dir: PathBuf,
 
-    /// Maximum sequence length for GPU scratch buffers (default 8192 -> ~5.56 GiB allocated)
+    /// Maximum sequence length for GPU scratch buffers. Also bounds packed groups.
     #[arg(long, default_value_t = 8192, env = "STREAMLINE_GUARD_MAX_SEQ_LEN")]
     max_seq_len: usize,
 
@@ -36,9 +38,14 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = Scaling::Checkpoint, env = "STREAMLINE_GUARD_SCALING")]
     scaling: Scaling,
 
-    /// Pack prompts within a request for throughput. Scores can shift near thresholds.
-    #[arg(long, env = "STREAMLINE_GUARD_PACK")]
-    pack: bool,
+    /// Attention kernel. Auto selects MMA on compute capability 12.1 and WMMA elsewhere.
+    #[arg(long, value_enum, default_value_t = Attention::Auto, env = "STREAMLINE_GUARD_ATTENTION")]
+    attention: Attention,
+
+    /// Group prompts in one request. Bare --pack means all. Short caps each group at 896 tokens.
+    #[arg(long, value_enum, num_args = 0..=1, require_equals = true, default_missing_value = "all",
+          default_value_t = Packing::Off, env = "STREAMLINE_GUARD_PACK")]
+    pack: Packing,
 
     /// Token lengths to warm before serving or testing, e.g. 128,384,2252.
     #[arg(long, value_delimiter = ',', env = "STREAMLINE_GUARD_WARMUP")]
@@ -75,6 +82,57 @@ enum Commands {
         /// Optional JSONL file path to persist scan audit events (reloaded on startup for /dashboard)
         #[arg(long, env = "STREAMLINE_GUARD_AUDIT_LOG")]
         audit_log: Option<PathBuf>,
+
+        /// Optional pinned Horizon small model directory for extra warnings on primary-safe scans.
+        #[arg(long, env = "STREAMLINE_GUARD_REVIEW_MODEL_DIR")]
+        review_model_dir: Option<PathBuf>,
+
+        /// Independent warning threshold. Never changes the block threshold.
+        #[arg(
+            long,
+            default_value_t = review::DEFAULT_THRESHOLD,
+            requires = "review_model_dir",
+            env = "STREAMLINE_GUARD_REVIEW_THRESHOLD"
+        )]
+        review_threshold: f32,
+
+        /// Also warn when BOTH the primary and review scores reach these cutoffs.
+        #[arg(
+            long,
+            value_name = "PRIMARY,SECONDARY",
+            requires = "review_model_dir",
+            env = "STREAMLINE_GUARD_REVIEW_AGREEMENT"
+        )]
+        review_agreement: Option<review::Agreement>,
+
+        /// Optional pinned Wolf Defender Base for remaining web and uncertain direct scans.
+        #[arg(
+            long,
+            env = "STREAMLINE_GUARD_REVIEW_WOLF_DIR",
+            requires = "review_model_dir"
+        )]
+        review_wolf_dir: Option<PathBuf>,
+
+        /// Limit Wolf to a subset of --review-modes. Defaults to all enabled review modes.
+        #[arg(
+            long,
+            value_enum,
+            value_delimiter = ',',
+            requires = "review_wolf_dir",
+            env = "STREAMLINE_GUARD_REVIEW_WOLF_MODES"
+        )]
+        review_wolf_modes: Option<Vec<review::ReviewMode>>,
+
+        /// Opt in to reviewing user prompts, web content or both after primary scoring.
+        #[arg(
+            long,
+            value_enum,
+            default_value = "user_prompt",
+            value_delimiter = ',',
+            requires = "review_model_dir",
+            env = "STREAMLINE_GUARD_REVIEW_MODES"
+        )]
+        review_modes: Vec<review::ReviewMode>,
     },
     /// Run built-in calibration & prompt-injection accuracy suite directly on GPU
     SelfTest {
@@ -84,7 +142,11 @@ enum Commands {
     },
     /// Compare warmed eager and graph execution with identical synthetic token IDs.
     Profile {
-        #[arg(long, value_delimiter = ',', default_value = "128,384,2048,2049,2252")]
+        #[arg(
+            long,
+            value_delimiter = ',',
+            default_value = "128,300,384,421,560,2048,2049,2252"
+        )]
         lengths: Vec<usize>,
         #[arg(long, default_value_t = 5)]
         samples: usize,
@@ -108,12 +170,16 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    if cli.pack == Packing::Short && cli.scaling != Scaling::Checkpoint {
+        bail!("--pack=short requires checkpoint scaling");
+    }
 
     let load = || -> Result<DecisionEngine> {
-        let mut engine = DecisionEngine::load(&cli.model_dir, cli.max_seq_len, cli.scaling)?;
-        engine.pack = cli.pack;
+        let mut engine =
+            DecisionEngine::load(&cli.model_dir, cli.max_seq_len, cli.scaling, cli.attention)?;
+        engine.packing = cli.pack;
         engine.graphs_enabled = !cli.no_graphs;
-        tracing::info!(scaling=?cli.scaling,pack=engine.pack,graphs=engine.graphs_enabled,"inference configuration");
+        tracing::info!(scaling=?cli.scaling,attention=?engine.attention(),packing=?engine.packing,graphs=engine.graphs_enabled,"inference configuration");
         engine.warmup(&cli.warmup, 0)?;
         Ok(engine)
     };
@@ -124,6 +190,12 @@ async fn main() -> Result<()> {
             allow_unspecified,
             api_key,
             audit_log,
+            review_model_dir,
+            review_threshold,
+            review_agreement,
+            review_wolf_dir,
+            review_wolf_modes,
+            review_modes,
         } => {
             if host.is_empty() {
                 bail!("At least one --host IP address is required");
@@ -163,7 +235,22 @@ async fn main() -> Result<()> {
                 .unwrap_or("nemotron-3.5-decision-8b-nvfp4")
                 .to_string();
             let audit_log = audit_log.filter(|p| !p.as_os_str().is_empty());
-            let state = Arc::new(AppState::new(engine, model_name, api_key, audit_log)?);
+            let review = review_model_dir
+                .as_deref()
+                .map(|dir| {
+                    review::InjectionReview::load(
+                        dir,
+                        review_threshold,
+                        review_modes,
+                        review_agreement,
+                        review_wolf_dir.as_deref(),
+                        review_wolf_modes,
+                    )
+                })
+                .transpose()?;
+            let state = Arc::new(AppState::new(
+                engine, model_name, api_key, audit_log, review,
+            )?);
             server::serve(state, &addrs).await?;
         }
         Commands::Profile { lengths, samples } => {
@@ -327,9 +414,9 @@ fn run_self_test(engine: &mut DecisionEngine, tolerance: f32) -> Result<()> {
     println!("\nBenchmark Summary: {passed}/{} passed", cases.len());
 
     println!(
-        "\n=== 3. Batch consistency ({:?}, pack={}) ===",
+        "\n=== 3. Batch consistency ({:?}, pack={:?}) ===",
         engine.scaling(),
-        engine.pack
+        engine.packing
     );
     let pb = engine.prompt_builder();
     let q = server::build_guard_noul_question(&ScanMode::WebContent);
@@ -402,4 +489,117 @@ fn run_self_test(engine: &mut DecisionEngine, tolerance: f32) -> Result<()> {
         bail!("self-test failed: {passed}/{} expected verdicts, calibration={calibration_ok}, max_delta={worst}, threshold_changes={changes}",cases.len());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_is_opt_in_and_requires_a_model() {
+        let parse = |extra: &[&str]| {
+            Cli::try_parse_from(
+                ["guard", "--model-dir", ".", "serve"]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+        };
+        let Commands::Serve {
+            review_model_dir, ..
+        } = parse(&[]).unwrap().command
+        else {
+            unreachable!()
+        };
+        assert!(review_model_dir.is_none());
+        assert!(parse(&["--review-threshold", "0.92"]).is_err());
+        assert!(parse(&["--review-agreement", "0.05,0.50"]).is_err());
+        assert!(parse(&["--review-wolf-dir", "wolf"]).is_err());
+        assert!(parse(&["--review-model-dir", "review", "--review-wolf-dir", "wolf"]).is_ok());
+        let Commands::Serve {
+            review_model_dir,
+            review_threshold,
+            review_agreement,
+            review_modes,
+            ..
+        } = parse(&["--review-model-dir", "review"]).unwrap().command
+        else {
+            unreachable!()
+        };
+        assert_eq!(review_model_dir, Some(PathBuf::from("review")));
+        assert_eq!(review_threshold, 0.90);
+        assert!(review_agreement.is_none());
+        assert_eq!(review_modes, vec![review::ReviewMode::UserPrompt]);
+        let Commands::Serve {
+            review_agreement, ..
+        } = parse(&[
+            "--review-model-dir",
+            "review",
+            "--review-agreement",
+            "0.05,0.50",
+        ])
+        .unwrap()
+        .command
+        else {
+            unreachable!()
+        };
+        assert_eq!(review_agreement, Some("0.05,0.50".parse().unwrap()));
+        assert!(parse(&[
+            "--review-model-dir",
+            "review",
+            "--review-modes",
+            "user_prompt,web_content"
+        ])
+        .is_ok());
+        assert!(parse(&[
+            "--review-model-dir",
+            "review",
+            "--review-modes",
+            "shell_command"
+        ])
+        .is_err());
+        assert!(parse(&["--review-modes", "web_content"]).is_err());
+        assert!(parse(&[
+            "--review-model-dir",
+            "review",
+            "--review-wolf-modes",
+            "user_prompt"
+        ])
+        .is_err());
+        let Commands::Serve {
+            review_wolf_modes, ..
+        } = parse(&[
+            "--review-model-dir",
+            "review",
+            "--review-modes",
+            "user_prompt,web_content",
+            "--review-wolf-dir",
+            "wolf",
+            "--review-wolf-modes",
+            "user_prompt",
+        ])
+        .unwrap()
+        .command
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            review_wolf_modes,
+            Some(vec![review::ReviewMode::UserPrompt])
+        );
+    }
+
+    #[test]
+    fn packing_cli_accepts_boolean_aliases_and_bare_flag() {
+        for (flag, expected) in [
+            ("--pack", Packing::All),
+            ("--pack=true", Packing::All),
+            ("--pack=false", Packing::Off),
+            ("--pack=off", Packing::Off),
+            ("--pack=short", Packing::Short),
+        ] {
+            let cli =
+                Cli::try_parse_from(["guard", "--model-dir", ".", flag, "self-test"]).unwrap();
+            assert_eq!(cli.pack, expected);
+        }
+    }
 }

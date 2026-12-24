@@ -1,9 +1,10 @@
 //! One engine owner, one pending GPU job per admitted request. CPU preparation and
 //! audit work stay on blocking workers. A long document rejoins the FIFO per chunk.
 use super::{
-    ApiError, AppState, BuiltPrompt, DecisionEngine, DecisionResult, MAX_CONCURRENT_REQUESTS,
+    ApiError, AppState, BuiltPrompt, DecisionEngine, DecisionResult, GuardScanRequest,
+    GuardScanResponse, MAX_CONCURRENT_REQUESTS,
 };
-use crate::engine::Scaling;
+use crate::engine::{Packing, Scaling};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -27,10 +28,11 @@ struct Reply {
 }
 
 pub(super) struct Queue {
-    tx: SyncSender<Job>,
+    tx: Option<SyncSender<Job>>,
+    worker: Option<std::thread::JoinHandle<()>>,
     healthy: Arc<AtomicBool>,
     scaling: Scaling,
-    pub(super) pack: bool,
+    pub(super) packing: Packing,
 }
 
 struct OnDrop(Arc<AtomicBool>, bool);
@@ -42,20 +44,20 @@ impl Drop for OnDrop {
 
 impl Queue {
     pub(super) fn start(mut engine: DecisionEngine) -> std::io::Result<Self> {
-        Self::with_runner(engine.scaling(), engine.pack, move |refs| {
-            engine.run_built_prompts_batch(refs)
+        Self::with_runner(engine.scaling(), engine.packing, move |refs| {
+            engine.run_group(refs)
         })
     }
 
     fn with_runner(
         scaling: Scaling,
-        pack: bool,
+        packing: Packing,
         mut run: impl FnMut(&[&BuiltPrompt]) -> anyhow::Result<Vec<DecisionResult>> + Send + 'static,
     ) -> std::io::Result<Self> {
         let (tx, rx) = sync_channel::<Job>(MAX_CONCURRENT_REQUESTS);
         let healthy = Arc::new(AtomicBool::new(true));
         let status = healthy.clone();
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("guard-inference".into())
             .spawn(move || {
                 let _offline = OnDrop(status.clone(), false);
@@ -75,11 +77,20 @@ impl Queue {
                 }
             })?;
         Ok(Self {
-            tx,
+            tx: Some(tx),
+            worker: Some(worker),
             healthy,
             scaling,
-            pack,
+            packing,
         })
+    }
+
+    fn send(&self, job: Job) -> anyhow::Result<()> {
+        self.tx
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("GPU worker stopped"))?
+            .send(job)
+            .map_err(|_| anyhow::anyhow!("GPU worker offline"))
     }
 
     pub(super) fn healthy(&self) -> bool {
@@ -90,6 +101,21 @@ impl Queue {
     }
 }
 
+impl Drop for Queue {
+    fn drop(&mut self) {
+        // The worker owns the engine. Close its only sender before joining so
+        // the receive loop ends and CUDA resources are freed before process exit.
+        drop(self.tx.take());
+        if let Some(worker) = self.worker.take() {
+            if worker.join().is_err() {
+                tracing::error!("inference worker panicked");
+            } else {
+                tracing::info!("inference worker stopped");
+            }
+        }
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 struct Sample {
     wall: Duration,
@@ -97,11 +123,12 @@ struct Sample {
     inference: Duration,
     readout: Duration,
     audit: Duration,
+    review: Duration,
 }
 impl Sample {
     fn preparation(&self) -> Duration {
         self.wall
-            .saturating_sub(self.queue + self.inference + self.readout + self.audit)
+            .saturating_sub(self.queue + self.inference + self.readout + self.audit + self.review)
     }
 }
 
@@ -164,6 +191,7 @@ impl Metrics {
                 "window":r.recent.len(),"wall_ms":quantiles(|s|s.wall),
                 "queue_ms":quantiles(|s|s.queue),"inference_ms":quantiles(|s|s.inference),
                 "readout_ms":quantiles(|s|s.readout),"audit_ms":quantiles(|s|s.audit),
+                "injection_review_ms":quantiles(|s|s.review),
                 "prep_and_other_ms":quantiles(Sample::preparation)});
         }
         stats
@@ -187,12 +215,15 @@ impl Work {
     pub(super) fn run_built_prompts_batch(
         &mut self,
         prompts: &[&BuiltPrompt],
+        token_budget: usize,
     ) -> anyhow::Result<Vec<DecisionResult>> {
-        if !self.app.engine.pack {
-            prompts.iter().map(|p| self.run_built_prompt(p)).collect()
-        } else {
-            self.submit(prompts)
+        let mut results = Vec::with_capacity(prompts.len());
+        let limit = token_budget.min(self.max_seq_len());
+        // Each group rejoins the worker queue, giving other callers a turn.
+        for group in self.app.engine.packing.groups(prompts, limit) {
+            results.extend(self.submit(group)?);
         }
+        Ok(results)
     }
     fn submit(&mut self, prompts: &[&BuiltPrompt]) -> anyhow::Result<Vec<DecisionResult>> {
         anyhow::ensure!(!self.cancelled.load(Ordering::Acquire), "request cancelled");
@@ -203,11 +234,7 @@ impl Work {
             reply,
         };
         let queued = Instant::now();
-        self.app
-            .engine
-            .tx
-            .send(job)
-            .map_err(|_| anyhow::anyhow!("GPU worker offline"))?;
+        self.app.engine.send(job)?;
         let r = rx
             .recv()
             .map_err(|_| anyhow::anyhow!("GPU job cancelled or worker offline"))?;
@@ -220,6 +247,34 @@ impl Work {
         self.sample.inference += r.elapsed.saturating_sub(readout);
         Ok(results)
     }
+    pub(super) fn review_prompt(
+        &mut self,
+        req: &GuardScanRequest,
+        out: &mut GuardScanResponse,
+    ) -> Result<(), ApiError> {
+        let Some(review) = &self.app.injection_review else {
+            return Ok(());
+        };
+        let Some(mode) = out.review_mode(&req.mode, &review.modes) else {
+            return Ok(());
+        };
+        let mut times = crate::review::Timings::default();
+        let result = review
+            .scan(&req.content, mode, out.score, &self.cancelled, &mut times)
+            .map_err(ApiError::Internal)?
+            .ok_or_else(|| {
+                ApiError::PayloadTooLarge(format!(
+                    "injection review exceeds {} overlapping windows",
+                    crate::review::MAX_WINDOWS
+                ))
+            })?;
+        self.sample.queue += times.queue;
+        self.sample.review += times.inference;
+        out.latency_ms += ms(times.inference);
+        out.apply_review(mode, result);
+        Ok(())
+    }
+
     pub(super) fn audit(&mut self, record: impl FnOnce()) {
         let start = Instant::now();
         record();
@@ -266,9 +321,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shutdown_waits_for_inference_resources_to_be_released() {
+        use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+
+        struct Engine {
+            dropping: Sender<()>,
+            release: Receiver<()>,
+        }
+        impl Drop for Engine {
+            fn drop(&mut self) {
+                let _ = self.dropping.send(());
+                let _ = self.release.recv_timeout(Duration::from_secs(5));
+            }
+        }
+
+        let (dropping, started) = channel();
+        let (release, gate) = channel();
+        let engine = Engine {
+            dropping,
+            release: gate,
+        };
+        let queue = Queue::with_runner(Scaling::Checkpoint, Packing::Off, move |_| {
+            let _keep_alive = &engine;
+            Ok(vec![])
+        })
+        .unwrap();
+        let (stopped, done) = channel();
+        let shutdown = std::thread::spawn(move || {
+            drop(queue);
+            stopped.send(()).unwrap();
+        });
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        let premature = done.recv_timeout(Duration::from_millis(50));
+        release.send(()).unwrap();
+        assert_eq!(premature, Err(RecvTimeoutError::Timeout));
+        done.recv_timeout(Duration::from_secs(2)).unwrap();
+        shutdown.join().unwrap();
+    }
+
+    #[test]
     fn cancelled_jobs_are_skipped_and_health_recovers() {
         let mut calls = 0;
-        let queue = Queue::with_runner(Scaling::Checkpoint, false, move |_| {
+        let queue = Queue::with_runner(Scaling::Checkpoint, Packing::Off, move |_| {
             calls += 1;
             anyhow::ensure!(calls > 1, "simulated CUDA failure");
             Ok(vec![])
@@ -277,7 +371,6 @@ mod tests {
         let submit = |cancelled| {
             let (reply, rx) = sync_channel(1);
             queue
-                .tx
                 .send(Job {
                     prompts: vec![],
                     cancelled: Arc::new(AtomicBool::new(cancelled)),
@@ -310,6 +403,7 @@ mod tests {
                     inference: Duration::from_millis(4),
                     readout: Duration::from_millis(1),
                     audit: Duration::from_millis(2),
+                    review: Duration::from_millis(1),
                 },
             );
         }
@@ -318,7 +412,8 @@ mod tests {
         assert_eq!(route["window"], 2048);
         assert_eq!(route["items"], 2049);
         assert_eq!(route["wall_ms"]["p50"], 1034.0);
-        assert_eq!(route["prep_and_other_ms"]["p50"], 1024.0);
+        assert!((route["prep_and_other_ms"]["p50"].as_f64().unwrap() - 1023.0).abs() < 1e-9);
+        assert_eq!(route["injection_review_ms"]["p50"], 1.0);
     }
     #[test]
     fn request_and_item_counts_are_distinct() {

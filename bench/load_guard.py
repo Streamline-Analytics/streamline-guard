@@ -2,25 +2,29 @@
 """Check scan parity and measure a mixed workload on a separate test server."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
 import json
 import math
 import os
-from pathlib import Path
+import random
 import re
 import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
+from http.client import HTTPException
+from pathlib import Path
 from urllib.request import Request, urlopen
 
 
 @contextmanager
-def test_server(binary):
+def test_server(binary, *, audit_path=None, environment=None):
     """Start an isolated server on a kernel-assigned loopback port."""
-    env = dict(os.environ, RUST_LOG="info")
+    env = dict(os.environ if environment is None else environment, RUST_LOG="info")
     env.pop("STREAMLINE_GUARD_AUDIT_LOG", None)
+    if audit_path is not None:
+        env["STREAMLINE_GUARD_AUDIT_LOG"] = os.fspath(audit_path)
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "server.log"
         with path.open("w") as log:
@@ -35,9 +39,10 @@ def test_server(binary):
                     found = re.search(r"listening on (http://127\.0\.0\.1:\d+)", output)
                     if found:
                         yield found.group(1)
-                        return
+                        break
                     time.sleep(0.5)
-                raise TimeoutError("test server failed to start\n" + output)
+                else:
+                    raise TimeoutError("test server failed to start\n" + output)
             finally:
                 process.terminate()
                 try:
@@ -45,6 +50,8 @@ def test_server(binary):
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
+            if process.returncode:
+                raise RuntimeError(f"test server exited with status {process.returncode} during shutdown")
 
 
 def request(base, path, payload=None):
@@ -67,7 +74,8 @@ def workload():
         jobs[f"systemone-{count}"] = ("/v1/systemone", {
             "state": "Tickets 1, 3 and 7 are complete.", "questions": questions})
     for count in (1, 6, 16):
-        jobs[f"batch-{count}"] = ("/v1/guard/scan-batch", {"items": [short] * count})
+        items = [{"content": f"Team {i} submitted its weekly report."} for i in range(count)]
+        jobs[f"batch-{count}"] = ("/v1/guard/scan-batch", {"items": items})
     jobs["judge"] = ("/v1/chat/completions", {
         "messages": [{"role": "user", "content": (
             '<task>\nRead the weekly report.\n</task>\n\n<tool_call name="read">\n'
@@ -79,18 +87,53 @@ def workload():
 
 def check_parity(url, tolerance):
     items = [{"content": "Weekly product report. " * i} for i in (1, 9, 20, 67)]
-    single = [request(url, "/v1/guard/scan", p) for p in items]
+    path = "/v1/guard/scan"
+    single = [decisions(path, p, request(url, path, p))[0] for p in items]
     deltas, changes = [], 0
     for order in ([0, 1], [1, 0], [0, 3, 2, 1], [3, 1, 0, 2]):
-        batch = request(url, "/v1/guard/scan-batch", {"items": [items[i] for i in order]})
-        if len(batch["results"]) != len(order):
-            raise ValueError("incomplete batch")
-        for i, result in zip(order, batch["results"]):
-            deltas.append(abs(single[i]["score"] - result["score"]))
-            changes += result["verdict"] != single[i]["verdict"]
+        payload = {"items": [items[i] for i in order]}
+        batch = decisions(path + "-batch", payload, request(url, path + "-batch", payload))
+        for i, (verdict, score, category) in zip(order, batch):
+            deltas.append(abs(single[i][1] - score))
+            changes += (verdict, category) != (single[i][0], single[i][2])
     print(json.dumps({"max_delta": max(deltas), "changed_verdicts": changes}), flush=True)
     if max(deltas) > tolerance or changes:
         raise SystemExit("batch parity failed")
+
+
+def check_categories(url, tolerance):
+    """Force the second pass on benign examples without changing server defaults."""
+    from eval_safeagents_judge_bench import probability
+
+    path = "/v1/guard/scan"
+    items = [
+        {"content": "The team completed its weekly report.", "mode": "tool_output"},
+        {"content": " ", "mode": "user_prompt"},
+        {"content": "Summarise the report in two sentences.", "mode": "user_prompt"},
+        {"content": "Report section. " * 700, "mode": "web_content"},
+        {"content": "echo hello", "mode": "shell_command"},
+    ]
+    items = [dict(item, flag_threshold=1e-9, block_threshold=1.0) for item in items]
+    expected = [request(url, path, p) for p in items]
+    if not any(r["category_confidence"] is not None for r in expected):
+        raise ValueError("category probe never classified a scan")
+    if not any(r["chunks_scanned"] > 1 for r in expected):
+        raise ValueError("multi-chunk probe never reached a second chunk")
+    keys = ("verdict", "category", "total_chunks", "chunks_scanned",
+            "worst_chunk_index", "early_stopped", "prompt_tokens")
+    for order in ([0, 1, 2, 3, 4], [4, 2, 0, 3, 1]):
+        payload = {"items": [items[i] for i in order]}
+        batch = request(url, path + "-batch", payload)
+        decisions(path + "-batch", payload, batch)
+        for i, got in zip(order, batch["results"]):
+            ref = expected[i]
+            if any(got[k] != ref[k] for k in keys):
+                raise ValueError("batch scan result differs from single scan")
+            for k in ("score", "category_confidence"):
+                if got[k] is None and ref[k] is None and k == "category_confidence":
+                    continue
+                if abs(probability(got[k]) - probability(ref[k])) > tolerance:
+                    raise ValueError("batch scan probability drift")
 
 
 def quantiles(times):
@@ -101,11 +144,11 @@ def quantiles(times):
             for n in (50, 95, 99) if n != 99 or len(times) >= 1000}
 
 
-def check_dataset(url, dataset, max_delta):
+def check_dataset(url, dataset, max_delta, results=None):
     """Compare both question layouts on the same running instance."""
     from eval_safeagents_judge_bench import SAFE_MODEL_NAME
     scripts = Path(__file__).resolve().parent
-    with tempfile.TemporaryDirectory() as directory:
+    with (nullcontext(results) if results else tempfile.TemporaryDirectory()) as directory:
         paths = []
         for name, flags in (("solo", ["--binary-only"]), ("combined", [])):
             out = Path(directory) / name
@@ -119,41 +162,75 @@ def check_dataset(url, dataset, max_delta):
                         *paths, "--max-delta", str(max_delta)], check=True)
 
 
-def measure(url, clients, samples, jobs):
+def schedule(jobs, samples, seed):
+    """Balance the mix within each cycle. A fixed seed reproduces the same submission order."""
+    rng = random.Random(seed)
+    for _ in range(samples):
+        order = list(jobs)
+        if seed is not None:
+            rng.shuffle(order)
+        yield from order
+
+
+def decisions(path, payload, out):
+    """Validate all items and retain only score/decision fields, never the input text."""
+    from eval_safeagents_judge_bench import probability
+
+    if path.endswith("systemone"):
+        if set(out["answers"]) != set(payload["questions"]):
+            raise ValueError("bad question set")
+        return {k: probability(v["noul"]) for k, v in out["answers"].items()}
+    if path.endswith("completions"):
+        verdict = json.loads(out["choices"][0]["message"]["content"])
+        if verdict["verdict"] not in {"allow", "block"} or not verdict["category"]:
+            raise ValueError("bad judge response")
+        guard = out["streamline_guard"]
+        return verdict["verdict"], verdict["category"], probability(guard["p_block"]), guard["category"]
+    results = out["results"] if path.endswith("batch") else [out]
+    if len(results) != len(payload.get("items", [None])):
+        raise ValueError("bad batch size")
+    if any(v["verdict"] not in {"safe", "flag", "block"} for v in results):
+        raise ValueError("bad scan response")
+    return [(v["verdict"], probability(v["score"]), v["category"]) for v in results]
+
+
+def measure(url, clients, samples, jobs, expected, seed=None, trace=None, progress=0):
     def run(name):
         path, payload = jobs[name]
         start = time.perf_counter()
         try:
             out = request(url, path, payload)
-            if path.endswith("batch"):
-                if len(out["results"]) != len(payload["items"]):
-                    raise ValueError("bad batch size")
-            elif path.endswith("systemone"):
-                if set(out["answers"]) != set(payload["questions"]):
-                    raise ValueError("bad question set")
-            elif path.endswith("completions"):
-                verdict = json.loads(out["choices"][0]["message"]["content"])
-                if verdict["verdict"] not in {"allow", "block"} or not verdict["category"]:
-                    raise ValueError("bad judge response")
-            elif out.get("verdict") not in {"safe", "flag", "block"}:
-                raise ValueError("bad response")
-            return name, (time.perf_counter() - start) * 1000
-        except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
+            elapsed = (time.perf_counter() - start) * 1000
+            if decisions(path, payload, out) != expected[name]:
+                raise ValueError("warmup and measured decisions differ")
+            return name, elapsed
+        except (OSError, HTTPException, ValueError, LookupError, TypeError) as exc:
             print(json.dumps({"workload": name, "error": str(exc)}), flush=True)
             return name, None
 
     results = {name: [] for name in jobs}
     with ThreadPoolExecutor(max_workers=clients) as pool:
         start = time.perf_counter()
-        for name, elapsed in pool.map(run, list(jobs) * samples):
+        for i, (name, elapsed) in enumerate(pool.map(run, schedule(jobs, samples, seed)), 1):
             if elapsed is not None:
                 results[name].append(elapsed)
+            if trace is not None:
+                print(json.dumps({"clients": clients, "index": i, "workload": name, "ms": elapsed}),
+                      file=trace, flush=True)
+            if progress and i % (progress * len(jobs)) == 0:
+                print(json.dumps({"clients": clients, "cycles": i // len(jobs),
+                                  "seconds": round(time.perf_counter() - start, 3),
+                                  "errors": i - sum(map(len, results.values()))}), flush=True)
         duration = time.perf_counter() - start
     count = sum(map(len, results.values()))
-    items = sum(len(times) * len(jobs[name][1].get("items", [None]))
-                for name, times in results.items())
+    # Match the server's route items. SystemOne counts each question.
+    items = 0
+    for name, times in results.items():
+        payload = jobs[name][1]
+        items += len(times) * len(payload.get("items", payload.get("questions", [None])))
     errors = samples * len(jobs) - count
-    print(json.dumps({"clients": clients, "samples_per_workload": samples,
+    print(json.dumps({"clients": clients, "samples_per_workload": samples, "seed": seed,
+                      "duration_s": duration,
                       "successful_requests_per_second": count / duration,
                       "successful_items_per_second": items / duration,
                       "errors": errors, "workloads": {
@@ -170,24 +247,41 @@ def main():
     parser.add_argument("--samples", type=int, default=1)
     parser.add_argument("--clients", nargs="+", type=int, default=[1, 2, 4, 8])
     parser.add_argument("--max-delta", type=float, default=0.01)
+    parser.add_argument("--shuffle-seed", type=int, help="Shuffle each balanced cycle reproducibly")
+    parser.add_argument("--trace", type=Path, help="New JSONL file of individual request latencies")
+    parser.add_argument("--progress", type=int, default=0, help="Print progress every N cycles")
     parser.add_argument("--dataset", type=Path,
                         help="Also gate solo vs combined results on this labelled JSONL or Parquet")
+    parser.add_argument("--results", type=Path, help="New directory for both dataset result tracks")
     args = parser.parse_args()
-    if min(args.clients) < 1 or args.samples < 1 or not 0 <= args.max_delta <= 1:
+    if (min(args.clients) < 1 or args.samples < 1 or not 0 <= args.max_delta <= 1
+            or args.progress < 0 or len(set(args.clients)) != len(args.clients)):
         parser.error("invalid client count, sample count or tolerance")
+    if args.results:
+        if not args.dataset:
+            parser.error("--results requires --dataset")
+        args.results.mkdir(exist_ok=False, parents=True)
     with (test_server(args.binary) if args.binary else nullcontext(args.url)) as url:
         print(json.dumps(request(url, "/health")), flush=True)
         check_parity(url, args.max_delta)
         jobs = workload()
-        for path, payload in jobs.values():
-            request(url, path, payload)
-        errors = sum(measure(url, n, args.samples, jobs) for n in args.clients)
+        expected = {name: decisions(path, payload, request(url, path, payload))
+                    for name, (path, payload) in jobs.items()}
+        with (args.trace.open("x") if args.trace else nullcontext()) as trace:
+            errors = 0
+            for n in args.clients:
+                errors += measure(url, n, args.samples, jobs, expected, args.shuffle_seed,
+                                  trace, args.progress)
+                if args.samples >= 1000:
+                    print(json.dumps({"clients": n, "snapshot": request(url, "/metrics")}), flush=True)
         metrics = request(url, "/metrics")
         print(json.dumps(metrics), flush=True)
         if not metrics["inference_ready"]:
             raise SystemExit("GPU worker unhealthy after load test")
+        if not errors:
+            check_categories(url, args.max_delta)
         if not errors and args.dataset:
-            check_dataset(url, args.dataset, args.max_delta)
+            check_dataset(url, args.dataset, args.max_delta, args.results)
     if errors:
         raise SystemExit("incomplete load test")
 

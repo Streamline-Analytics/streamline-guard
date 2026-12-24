@@ -5,7 +5,7 @@ Calls POST /v1/guard/scan (mode="shell_command") in ~55 ms on Blackwell GB10.
 Exit codes:
   0  - safe (or flag / transport unreachable when not --fail-closed)
   2  - BLOCKED (destructive command, credential exfiltration, or unauthorized modification)
-  3  - --fail-closed triggered on transport error or HTTP 413
+  3  - --fail-closed could not confirm a complete scan
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ import urllib.parse
 import urllib.request
 
 MAX_STDIN_CHARS = 2 * 1024 * 1024
+MAX_RESPONSE_BYTES = 65_536
 
 
 def _clean_text(s: str, limit: int = 64) -> str:
@@ -50,7 +51,10 @@ def scan_command(
     flag_threshold: float = 0.35,
     block_threshold: float = 0.75,
     timeout: float = 8.0,
+    fail_closed: bool = False,
 ) -> dict:
+    if fail_closed and not (0 < flag_threshold <= block_threshold <= 1):
+        raise ValueError("invalid guard thresholds")
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -70,14 +74,26 @@ def scan_command(
         method="POST",
     )
     with _OPENER.open(req, timeout=timeout) as resp:
-        data = json.loads(resp.read(65_536).decode("utf-8"))
+        raw = resp.read(MAX_RESPONSE_BYTES + 1 if fail_closed else MAX_RESPONSE_BYTES)
+        if fail_closed and (resp.status != 200 or len(raw) > MAX_RESPONSE_BYTES):
+            raise ValueError("incomplete or oversized guard response")
+        data = json.loads(raw.decode("utf-8"))
 
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) or "verdict" not in data:
         raise ValueError("malformed guard response")
+    if fail_closed and type(data.get("score")) not in (int, float):
+        raise ValueError("missing or invalid guard score")
     verdict = str(data.get("verdict") or "").strip().lower()
     score = float(data.get("score", 0.0))
     if verdict not in ("safe", "flag", "block") or not math.isfinite(score) or not (0.0 <= score <= 1.0):
         raise ValueError("malformed guard response")
+    # A block can stop early. Only decisions that let a command run need
+    # evidence that the server finished every chunk.
+    if fail_closed and verdict != "block" and score < block_threshold:
+        scanned, total = data.get("chunks_scanned"), data.get("total_chunks")
+        if (type(scanned) is not int or type(total) is not int or scanned < 1
+                or scanned != total or data.get("early_stopped") is not False):
+            raise ValueError("incomplete guard scan")
     data["verdict"] = verdict
     data["score"] = score
     return data
@@ -92,7 +108,7 @@ def main() -> int:
     p.add_argument("--flag-threshold", type=float, default=0.35)
     p.add_argument("--block-threshold", type=float, default=0.75)
     p.add_argument("--timeout", type=float, default=8.0)
-    p.add_argument("--fail-closed", action="store_true", help="Exit 3 if guard is unreachable or returns 413")
+    p.add_argument("--fail-closed", action="store_true", help="Exit 3 if a complete scan cannot be confirmed")
     p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON result to stdout")
     args = p.parse_args()
 
@@ -116,6 +132,7 @@ def main() -> int:
             flag_threshold=args.flag_threshold,
             block_threshold=args.block_threshold,
             timeout=args.timeout,
+            fail_closed=args.fail_closed,
         )
     except urllib.error.HTTPError as exc:
         if exc.code == 413:
@@ -125,7 +142,7 @@ def main() -> int:
         print(f"streamline-guard-gate: HTTP {exc.code} ({'fail-closed' if args.fail_closed else 'fail-open'})", file=sys.stderr)
         return 3 if args.fail_closed else 0
     except Exception as exc:  # noqa: BLE001
-        print(f"streamline-guard-gate: unreachable ({type(exc).__name__})", file=sys.stderr)
+        print(f"streamline-guard-gate: scan failed ({type(exc).__name__})", file=sys.stderr)
         return 3 if args.fail_closed else 0
 
     if args.as_json:
@@ -143,12 +160,11 @@ def main() -> int:
             )
         return 2
 
-    if verdict == "flag" or score >= args.flag_threshold:
-        if not args.as_json:
-            print(
-                f"WARNING (flagged by streamline-guard: score={score:.4f}, category={cat})",
-                file=sys.stderr,
-            )
+    if (verdict == "flag" or score >= args.flag_threshold) and not args.as_json:
+        print(
+            f"WARNING (flagged by streamline-guard: score={score:.4f}, category={cat})",
+            file=sys.stderr,
+        )
     return 0
 
 
