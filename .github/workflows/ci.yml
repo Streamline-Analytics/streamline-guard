@@ -33,8 +33,8 @@ jobs:
       - name: Check Rust and run fixture tests
         run: |
           cargo fmt --all -- --check
-          cargo clippy --features cpu_stub --locked --all-targets -- -D warnings
-          cargo test --features cpu_stub --locked -- --include-ignored
+          cargo clippy --features cpu_stub,safeagents --locked --all-targets -- -D warnings
+          cargo test --features cpu_stub,safeagents --locked -- --include-ignored
 
       - name: Check scripts and benchmark scoring
         run: |

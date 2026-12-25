@@ -195,8 +195,9 @@ One worker owns the Nemotron context. Each optional reviewer has its own CUDA st
 ## HTTP API
 
 ### `GET /dashboard` & `GET /v1/guard/events`
-- **`GET /dashboard`** — Self-contained dark-mode live monitoring UI (zero external assets, strict `script-src 'self'` CSP, zero `innerHTML` sinks) showing session & historical counters, latency/VRAM health, verdict filters (`All` / `Blocked & Flagged` / `Blocked` / `Flagged` / `Safe`), live search, and sanitized snippets for blocked/flagged events (safe prompts are never stored).
+- **`GET /dashboard`** shows Nemotron scans and, when configured, [SafeAgents tool decisions](integrations/safeagents/README.md) in one timeline. Filter by source and verdict, search by tool, reason or ID, or open a link such as `/dashboard#safeagents-17`. The two sources keep separate counters. The HTML, JavaScript and shield icons are embedded in the server.
 - **`GET /v1/guard/events?verdict=block&limit=100`** — JSON event feed backed by a 500-event ring buffer and optional persistent JSONL audit log (respects `STREAMLINE_GUARD_API_KEY` when configured).
+- **`GET /v1/guard/events?include_safeagents=true`** adds the latest redacted tool alerts in a separate `safeagents` object for permitted peers. Scan filters and limits apply to the original `events` array. Local policy blocks never enter model metrics. The dashboard refreshes every five seconds and displays the last policy sync time.
 
 ### `GET /health` & `GET /metrics`
 `/health` reports version, model, scaling, the active attention kernel, reviewer configuration, GPU memory and uptime. The boolean `pack` remains available alongside `packing` (`off`, `short` or `all`). Set `STREAMLINE_GUARD_BUILD_REVISION` to the Git commit at build time to include it in the `revision` field. This field is null when unset. The endpoint returns HTTP 503 if the memory query fails, the worker stops, or the latest inference in any enabled model failed. A successful inference in that model restores its readiness.

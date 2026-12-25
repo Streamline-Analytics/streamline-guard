@@ -3,7 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>streamline-guard — Live Decision Monitor</title>
+<title>Streamline Guard · Decision Monitor</title>
+<link rel="icon" type="image/png" sizes="64x64" href="/favicon.png">
+<link rel="icon" type="image/svg+xml" sizes="any" href="/favicon.svg">
+<link rel="apple-touch-icon" href="/favicon.png">
 <style>
   :root {
     --bg: #0b1020;
@@ -32,6 +35,7 @@
   }
   .brand { display: flex; align-items: center; gap: 12px; }
   .dot {
+    display: inline-block; vertical-align: .12em; margin-left: 3px;
     width: 10px; height: 10px; border-radius: 50%; background: var(--green);
     box-shadow: 0 0 10px var(--green);
   }
@@ -49,27 +53,57 @@
   button:disabled { opacity: 0.4; cursor: not-allowed; }
   select { cursor: pointer; padding: 6px 10px; }
   .hidden { display: none !important; }
+  .overview {
+    display: grid; gap: 16px; margin: 22px 0 24px;
+  }
+  .overview.combined { grid-template-columns: minmax(0,1.57fr) minmax(0,1fr); }
+  .overview-card {
+    min-width: 0; border: 1px solid var(--border); background: var(--panel);
+    border-radius: 14px; padding: 18px 20px;
+  }
+  .section-heading, .list-heading {
+    display: flex; align-items: center; justify-content: space-between;
+    flex-wrap: wrap; gap: 5px 12px;
+  }
+  h2 { font-size: 15px; font-weight: 620; margin: 0; }
+  .symbol {
+    display: inline-block; height: .6em; width: .6em; border-radius: 50%;
+    background: var(--cyan); margin-right: .6em; vertical-align: .08em;
+  }
+  .policy .symbol { background: #c0a3ff; }
+  .context { color: var(--muted); font-size: 12px; }
   .kpis {
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
-    gap: 12px; margin: 18px 0;
+    display: flex; align-items: stretch; justify-content: space-between;
+    margin: 18px 0 14px; gap: 10px;
   }
-  .kpi {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
-    padding: 14px 16px;
-  }
-  .kpi-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
-  .kpi-val { font-size: 26px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
-  .kpi-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
-  .c-red { color: var(--red); }
-  .c-amber { color: var(--amber); }
-  .c-green { color: var(--green); }
-  .c-cyan { color: var(--cyan); }
+  .kpi { font-variant-numeric: tabular-nums; }
+  .kpi-label { font-size: 12px; color: #adbcd0; }
+  .kpi-val { font-size: 26px; font-weight: 620; margin-top: 1px; letter-spacing: -.025em; }
+  .c-red { color: #ff828a; }
+  .c-amber { color: #ffc268; }
+  .c-green { color: #42d9a1; }
   .toolbar {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-    gap: 10px; margin-bottom: 14px;
+    gap: 12px; margin-bottom: 16px; scroll-margin-top: 14px;
   }
-  .pills { display: flex; flex-wrap: wrap; gap: 6px; }
-  .search { min-width: 260px; flex: 1; max-width: 380px; }
+  .pills { display: flex; flex-wrap: wrap; gap: 5px; }
+  .pills button { padding: 8px 13px; font-weight: 500; }
+  .filters { flex: 1; justify-content: end; }
+  .filters > * { height: 35px; }
+  .search { min-width: 205px; flex: 1; max-width: 305px; }
+  input::placeholder { color: var(--muted); }
+  .list-heading { margin: 20px 1px 10px; }
+  .list-heading h2 { color: #cbd7eb; font-size: 14px; }
+  .source-tag { font-weight: 600; font-size: 13px; color: var(--cyan); }
+  .policy .source-tag { color: #c8afff; }
+  .event-link { color: inherit; text-decoration: underline; text-underline-offset: 3px; }
+  .event-link:hover { color: var(--text); }
+  .decision { font-size: 13px; font-weight: 500; color: var(--text); }
+  .tool { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; color: #d5e3fa; overflow-wrap: anywhere; }
+  .policy-line { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 5px 16px; align-items: center; }
+  .policy-line .context { color: #acbdd6; }
+  .ev-left, .meta { min-width: 0; overflow-wrap: anywhere; }
+  :focus-visible { outline: 2px solid var(--cyan); outline-offset: 3px; }
   .auth-box {
     display: none; background: var(--panel); border: 1px solid var(--amber);
     border-radius: 10px; padding: 12px 14px; margin-bottom: 14px;
@@ -113,7 +147,7 @@
   .src {
     margin-top: 6px; font-size: 13px; color: #cbd5e1;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    word-break: break-all;
+    overflow-wrap: anywhere;
     unicode-bidi: isolate;
   }
   .snippet {
@@ -148,72 +182,120 @@
     margin-top: 22px; font-size: 12px; color: var(--muted);
     display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px;
   }
+  @media (max-width: 960px) {
+    .overview.combined { grid-template-columns: 1fr; }
+    .overview { gap: 10px; }
+    .overview-card { padding: 14px 16px; }
+    .kpis { margin: 10px 0; }
+    .kpi-val { font-size: 23px; }
+  }
+  @media (max-width: 765px) {
+    .wrap { padding: 16px 12px 28px; }
+    .brand, .brand > div { min-width: 0; overflow-wrap: anywhere; }
+    .filters { flex: 1 1 100%; justify-content: start; }
+    .search { max-width: none; }
+    .pills { width: 100%; }
+    .pills button { flex: 1 1 auto; padding: 8px; }
+    .kpis { gap: 8px; }
+    .engine .kpis { flex-wrap: wrap; }
+    .ev { padding: 12px; }
+    .ev-left { gap: 7px; }
+    .meta { font-size: 11px; }
+    .pager-controls { flex-basis: 100%; gap: 4px; flex-wrap: wrap; }
+    .pager-size { order: -1; }
+    .pager-controls > button { padding: 6px 8px; }
+    .pager-pages button { min-width: 26px; padding: 5px 6px; }
+    .pager-pages button:not(.active), .pager-ellipsis { display: none; }
+  }
+  @media (max-width: 520px) {
+    .engine .kpis { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); }
+    .engine .kpi:first-child { grid-column: 1 / 2; }
+    .engine .kpi:last-child { grid-row: 1; grid-column: 2 / 4; }
+    .policy .kpis { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); }
+    .pills button, .filters > * { font-size: 12px; }
+    .filters { display: grid; grid-template-columns: auto 1fr; min-width: 0; }
+    .filters > * { min-width: 0; width: 100%; padding: 6px 8px; }
+    #verdictSelect { width: 115px; }
+  }
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
     <div class="brand">
-      <div id="statusDot" class="dot"></div>
+      <img src="/favicon.svg" width="38" height="38" alt="">
       <div>
-        <h1>streamline-guard</h1>
-        <div id="headerSub" class="sub">Connecting to guard engine…</div>
+        <h1>Streamline Guard <span id="statusDot" class="dot" aria-hidden="true"></span></h1>
+        <div id="headerSub" class="sub" role="status">Connecting to guard engine…</div>
       </div>
     </div>
     <div class="controls">
-      <button id="autoBtn" class="active" type="button">Auto-refresh: 5s</button>
+      <button id="autoBtn" class="active" aria-pressed="true" type="button">Auto-refresh · 5s</button>
       <button id="refreshBtn" type="button">Refresh</button>
       <button id="clearKeyBtn" class="hidden" type="button">Lock</button>
     </div>
   </header>
 
   <div id="authBox" class="auth-box">
-    <span class="meta">Bearer API key required:</span>
-    <input id="apiKeyInput" type="password" placeholder="STREAMLINE_GUARD_API_KEY" autocomplete="off">
+    <span class="meta">Enter your dashboard API key</span>
+    <input id="apiKeyInput" aria-label="Bearer API key" type="password" placeholder="STREAMLINE_GUARD_API_KEY" autocomplete="off">
     <button id="saveKeyBtn" type="button">Unlock</button>
-    <span id="authErr" class="auth-err"></span>
+    <span role="alert" id="authErr" class="auth-err"></span>
   </div>
 
-  <section class="kpis">
-    <div class="kpi">
-      <div class="kpi-label">Total Scans</div>
-      <div id="kTotal" class="kpi-val">—</div>
-      <div id="kUptime" class="kpi-sub">this session: — · uptime —</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-label">Blocked</div>
-      <div id="kBlock" class="kpi-val c-red">—</div>
-      <div id="kBlockHist" class="kpi-sub">in loaded history: —</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-label">Flagged</div>
-      <div id="kFlag" class="kpi-val c-amber">—</div>
-      <div id="kFlagHist" class="kpi-sub">in loaded history: —</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-label">Safe</div>
-      <div id="kSafe" class="kpi-val c-green">—</div>
-      <div id="kSafeHist" class="kpi-sub">in loaded history: —</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-label">Avg request time · session</div>
-      <div id="kLat" class="kpi-val c-cyan">—</div>
-      <div id="kVram" class="kpi-sub">VRAM —</div>
-    </div>
+  <section id="overview" class="overview" aria-label="Decisions by source">
+    <section class="overview-card engine" aria-labelledby="scanHeading">
+      <div class="section-heading">
+        <h2 id="scanHeading"><span class="symbol"></span>Nemotron</h2>
+        <span class="context">Model scans</span>
+      </div>
+      <div class="kpis">
+        <div class="kpi"><div class="kpi-label">Scans</div><div id="kTotal" class="kpi-val">—</div></div>
+        <div class="kpi"><div class="kpi-label">Blocked</div><div id="kBlock" class="kpi-val c-red">—</div></div>
+        <div class="kpi"><div class="kpi-label">Flagged</div><div id="kFlag" class="kpi-val c-amber">—</div></div>
+        <div class="kpi"><div class="kpi-label">Safe</div><div id="kSafe" class="kpi-val c-green">—</div></div>
+        <div class="kpi"><div class="kpi-label">Avg request</div><div id="kLat" class="kpi-val">—</div></div>
+      </div>
+      <div id="kUptime" class="context"></div>
+    </section>
+
+    <section id="policyPanel" class="overview-card policy hidden" aria-labelledby="policyHeading">
+      <div class="section-heading">
+        <h2 id="policyHeading"><span class="symbol"></span>SafeAgents</h2>
+        <span class="context">Local tool decisions</span>
+      </div>
+      <div class="kpis">
+        <div class="kpi"><div class="kpi-label">Logged calls</div><div id="pTotal" class="kpi-val">—</div></div>
+        <div class="kpi"><div class="kpi-label">Blocked</div><div id="pBlock" class="kpi-val c-red">—</div></div>
+        <div class="kpi"><div class="kpi-label">Warnings</div><div id="pWarn" class="kpi-val c-amber">—</div></div>
+      </div>
+      <div id="policyInfo" class="context" role="status"></div>
+    </section>
   </section>
 
   <div class="toolbar">
-    <div class="pills" id="filterPills">
-      <button type="button" data-filter="all" class="active">All</button>
-      <button type="button" data-filter="alerts">Blocked &amp; Flagged</button>
-      <button type="button" data-filter="block">Blocked</button>
-      <button type="button" data-filter="flag">Flagged</button>
-      <button type="button" data-filter="safe">Safe</button>
+    <div id="sourcePills" class="pills hidden" role="group" aria-label="Source">
+      <button type="button" data-source="all" class="active" aria-pressed="true">All sources</button>
+      <button type="button" data-source="nemotron" aria-pressed="false"><span class="symbol"></span>Nemotron</button>
+      <button type="button" data-source="safeagents" class="policy" aria-pressed="false"><span class="symbol"></span>SafeAgents</button>
     </div>
-    <input id="searchInput" class="search" type="search" placeholder="Filter by source, mode, category, or snippet…">
+    <div class="controls filters">
+      <select id="verdictSelect" aria-label="Verdict">
+        <option value="all">All verdicts</option>
+        <option value="alerts">All alerts</option>
+        <option value="block">Blocked</option>
+        <option value="flag">Flagged &amp; suspicious</option>
+        <option value="safe">Safe scans</option>
+      </select>
+      <input id="searchInput" class="search" type="search" placeholder="Search tool, #ID, source or reason…" aria-label="Search decisions">
+    </div>
+  </div>
+  <div class="list-heading">
+    <h2 id="eventsHeading">Decision history</h2>
+    <span id="eventCount" class="context" role="status"></span>
   </div>
 
-  <main id="eventsList" class="events">
+  <main id="eventsList" class="events" aria-labelledby="eventsHeading">
     <div class="empty">Loading recent guard decisions…</div>
   </main>
 
@@ -239,6 +321,7 @@
 
   <footer>
     <span id="persistInfo">Audit log: —</span>
+    <span id="kVram"></span>
     <span id="lastUpdated">Last updated: —</span>
   </footer>
 </div>

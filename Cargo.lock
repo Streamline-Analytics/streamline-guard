@@ -1167,6 +1167,7 @@ dependencies = [
  "axum",
  "clap",
  "half",
+ "libc",
  "memmap2",
  "safetensors",
  "serde",

@@ -8,7 +8,7 @@ use crate::prompt::{
 };
 use crate::review::{self, InjectionReview, ReviewMode, ReviewScore};
 use axum::{
-    extract::{DefaultBodyLimit, Query, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
@@ -24,7 +24,9 @@ use std::time::Instant;
 use tokio::sync::Semaphore;
 use work::{Metrics, Queue};
 
+mod safeagents;
 mod work;
+pub use safeagents::SafeAgentsFeed;
 
 const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
 const MAX_QUESTIONS_PER_REQUEST: usize = 32;
@@ -91,6 +93,7 @@ pub struct AppState {
     max_seq_len: usize,
     metrics: Metrics,
     audit: Arc<AuditLog>,
+    safeagents: Option<SafeAgentsFeed>,
 }
 
 impl AppState {
@@ -100,6 +103,7 @@ impl AppState {
         api_key: Option<String>,
         audit_log_path: Option<PathBuf>,
         injection_review: Option<InjectionReview>,
+        safeagents: Option<SafeAgentsFeed>,
     ) -> anyhow::Result<Self> {
         let prompt_builder = engine.prompt_builder();
         let questions = BuiltinQuestions::encode(&prompt_builder)?;
@@ -126,6 +130,7 @@ impl AppState {
             max_seq_len,
             metrics: Metrics::default(),
             audit,
+            safeagents,
         })
     }
 
@@ -174,6 +179,8 @@ pub async fn serve(state: Arc<AppState>, bind_addrs: &[SocketAddr]) -> anyhow::R
         .route("/", get(|| async { Redirect::temporary("/dashboard") }))
         .route("/dashboard", get(dashboard_handler))
         .route("/dashboard.js", get(dashboard_js_handler))
+        .route("/favicon.svg", get(favicon_svg))
+        .route("/favicon.png", get(favicon_png))
         .route("/health", get(health_handler))
         .route("/metrics", get(metrics_handler))
         .route("/v1/systemone", post(systemone_handler))
@@ -200,11 +207,14 @@ pub async fn serve(state: Arc<AppState>, bind_addrs: &[SocketAddr]) -> anyhow::R
         let router = app.clone();
         let mut rx = shutdown_tx.subscribe();
         join_set.spawn(async move {
-            axum::serve(listener, router)
-                .with_graceful_shutdown(async move {
-                    let _ = rx.recv().await;
-                })
-                .await
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = rx.recv().await;
+            })
+            .await
         });
     }
 
@@ -369,7 +379,7 @@ async fn dashboard_handler() -> Response {
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
             (
                 header::CONTENT_SECURITY_POLICY,
-                "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+                "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
             ),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (header::X_FRAME_OPTIONS, "DENY"),
@@ -398,16 +408,40 @@ async fn dashboard_js_handler() -> Response {
         .into_response()
 }
 
+fn icon(mime: &'static str, bytes: &'static [u8]) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CONTENT_SECURITY_POLICY, "default-src 'none'"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+async fn favicon_svg() -> Response {
+    icon("image/svg+xml", include_bytes!("favicon.svg"))
+}
+
+async fn favicon_png() -> Response {
+    icon("image/png", include_bytes!("favicon.png"))
+}
+
 #[derive(Debug, Deserialize)]
 struct EventsQuery {
     #[serde(default)]
     verdict: Option<String>,
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    include_safeagents: bool,
 }
 
 async fn guard_events_handler(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Query(query): Query<EventsQuery>,
 ) -> Result<Response, ApiError> {
@@ -428,30 +462,39 @@ async fn guard_events_handler(
     let ring_counts = state.audit.ring_counts();
     let (reqs, avg_ms) = state.metrics.totals();
     let scans = state.audit.summary();
+    let mut data = json!({
+        "stats": {
+            "model": state.model_name,
+            "max_seq_len": state.max_seq_len,
+            "requests_total": reqs,
+            "session_scans": scans.total.saturating_sub(state.audit.loaded_summary().total),
+            "scan_safe": scans.safe,
+            "scan_flag": scans.flag,
+            "scan_block": scans.block,
+            "avg_latency_ms": avg_ms,
+            "vram_weights_mb": (state.vram_weights_bytes as f64 / (1024.0 * 1024.0)).round(),
+            "vram_scratch_mb": (state.vram_scratch_bytes as f64 / (1024.0 * 1024.0)).round(),
+            "uptime_secs": state.started_at.elapsed().as_secs(),
+        },
+        "ring_counts": ring_counts,
+        "audit_persistent": state.audit.is_persistent(),
+        "ring_capacity": MAX_RING_EVENTS,
+        "events": events,
+    });
+    // Policy decisions have their own IDs and counts. Never record them as inference.
+    if let Some(feed) = state
+        .safeagents
+        .as_ref()
+        .filter(|feed| query.include_safeagents && feed.permits(peer.ip()))
+    {
+        data["safeagents"] = feed.dashboard().await;
+    }
     Ok((
         [
             (header::CACHE_CONTROL, "no-store"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
-        Json(json!({
-            "stats": {
-                "model": state.model_name,
-                "max_seq_len": state.max_seq_len,
-                "requests_total": reqs,
-                "session_scans": scans.total.saturating_sub(state.audit.loaded_summary().total),
-                "scan_safe": scans.safe,
-                "scan_flag": scans.flag,
-                "scan_block": scans.block,
-                "avg_latency_ms": avg_ms,
-                "vram_weights_mb": (state.vram_weights_bytes as f64 / (1024.0 * 1024.0)).round(),
-                "vram_scratch_mb": (state.vram_scratch_bytes as f64 / (1024.0 * 1024.0)).round(),
-                "uptime_secs": state.started_at.elapsed().as_secs(),
-            },
-            "ring_counts": ring_counts,
-            "audit_persistent": state.audit.is_persistent(),
-            "ring_capacity": MAX_RING_EVENTS,
-            "events": events,
-        })),
+        Json(data),
     )
         .into_response())
 }

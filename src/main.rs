@@ -4,6 +4,7 @@ mod cuda_ffi;
 mod engine;
 mod prompt;
 mod review;
+mod safeagents;
 mod server;
 mod weights;
 
@@ -82,6 +83,18 @@ enum Commands {
         /// Optional JSONL file path to persist scan audit events (reloaded on startup for /dashboard)
         #[arg(long, env = "STREAMLINE_GUARD_AUDIT_LOG")]
         audit_log: Option<PathBuf>,
+
+        /// Optional redacted SafeAgents dashboard snapshot. Never use a raw journal here.
+        #[arg(long, env = "STREAMLINE_GUARD_SAFEAGENTS_SNAPSHOT")]
+        safeagents_snapshot: Option<PathBuf>,
+
+        /// Permit this additional proxy peer to read the snapshot (loopback is always permitted).
+        #[arg(
+            long,
+            env = "STREAMLINE_GUARD_SAFEAGENTS_PEER",
+            requires = "safeagents_snapshot"
+        )]
+        safeagents_peer: Option<IpAddr>,
 
         /// Optional pinned Horizon small model directory for extra warnings on primary-safe scans.
         #[arg(long, env = "STREAMLINE_GUARD_REVIEW_MODEL_DIR")]
@@ -190,6 +203,8 @@ async fn main() -> Result<()> {
             allow_unspecified,
             api_key,
             audit_log,
+            safeagents_snapshot,
+            safeagents_peer,
             review_model_dir,
             review_threshold,
             review_agreement,
@@ -235,6 +250,9 @@ async fn main() -> Result<()> {
                 .unwrap_or("nemotron-3.5-decision-8b-nvfp4")
                 .to_string();
             let audit_log = audit_log.filter(|p| !p.as_os_str().is_empty());
+            let safeagents = safeagents_snapshot
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|path| server::SafeAgentsFeed::new(path, safeagents_peer));
             let review = review_model_dir
                 .as_deref()
                 .map(|dir| {
@@ -249,7 +267,7 @@ async fn main() -> Result<()> {
                 })
                 .transpose()?;
             let state = Arc::new(AppState::new(
-                engine, model_name, api_key, audit_log, review,
+                engine, model_name, api_key, audit_log, review, safeagents,
             )?);
             server::serve(state, &addrs).await?;
         }

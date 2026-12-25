@@ -1,5 +1,6 @@
 [package]
 name = "streamline-guard"
+default-run = "streamline-guard"
 version = "0.1.4"
 edition = "2021"
 license = "MIT"
@@ -8,12 +9,19 @@ description = "Pure-Rust + CUDA 13 single-binary inference engine for NVIDIA Nem
 [features]
 default = []
 cpu_stub = []
+safeagents = ["dep:libc"]
+
+[[bin]]
+name = "guard-safeagents"
+path = "src/guard_safeagents.rs"
+required-features = ["safeagents"]
 
 [dependencies]
 anyhow = "1"
 axum = "0.8"
 clap = { version = "4", features = ["derive", "env"] }
 half = "2"
+libc = { version = "0.2", optional = true }
 memmap2 = "0.9"
 safetensors = "0.4"
 serde = { version = "1", features = ["derive"] }

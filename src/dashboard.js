@@ -5,6 +5,8 @@
   const ALLOWED_PAGE_SIZES = [10, 20, 50, 100];
 
   let currentFilter = "all";
+  let currentSource = "all";
+  let policyStatus;
   let autoRefresh = true;
   let timer = null;
   let lastEvents = [];
@@ -41,6 +43,10 @@
   }
 
   function clearApiKey() {
+    $("overview").classList.add("hidden");
+    $("sourcePills").classList.add("hidden");
+    for (const id of ["kVram", "persistInfo", "lastUpdated", "eventCount"]) $(id).textContent = "";
+    policyStatus = undefined;
     try { sessionStorage.removeItem("sg_api_key"); } catch (_) {}
     $("clearKeyBtn").classList.add("hidden");
   }
@@ -71,12 +77,6 @@
     if (cls) node.className = cls;
     if (text != null) node.textContent = text;
     return node;
-  }
-
-  function canonicalVerdict(raw) {
-    if (raw === "block") return "block";
-    if (raw === "flag") return "flag";
-    return "safe";
   }
 
   function buildPageNumbers(page, totalPages) {
@@ -130,77 +130,152 @@
     }
   }
 
-  function renderEvents() {
-    const list = $("eventsList");
-    const q = $("searchInput").value.trim().toLowerCase();
-    const filtered = lastEvents.filter((ev) => {
-      if (!q) return true;
-      const hay = [
-        ev.verdict || "",
-        ev.mode || "",
-        ev.source_url || "",
-        ev.category || "",
-        ev.snippet || ""
-      ].join(" ").toLowerCase();
-      return hay.includes(q);
-    });
+  const REASONS = {
+    undeclared_tool: "Undeclared tool",
+    host_scope: "Host outside the conversation",
+    scanner: "Scanner finding",
+    judge_blocked: "Judge rejected the call",
+    judge_unavailable: "Judge unavailable",
+    policy: "Tool policy",
+    credentials_signal: "Possible credential exposure",
+    instruction_search: "Instruction phrase search",
+    git_objects: "Unreachable Git objects"
+  };
+  const JUDGES = { allow: "Judge allowed", block: "Judge blocked", error: "Judge unavailable", none: "No judge called" };
 
+  function policySummary(feed) {
+    const ready = feed?.status === "ok" && Array.isArray(feed.events);
+    $("policyPanel").classList.toggle("hidden", !feed);
+    $("overview").classList.toggle("combined", !!feed);
+    $("sourcePills").classList.toggle("hidden", !feed && currentSource !== "safeagents");
+    const rows = ready ? feed.events : [];
+    const blocked = rows.filter(ev => ev.verdict === "blocked").length;
+    const allowed = rows.filter(ev => ev.judge === "allow").length;
+    $("pTotal").textContent = ready ? rows.length : "—";
+    $("pBlock").textContent = ready ? blocked : "—";
+    $("pWarn").textContent = ready ? rows.length - blocked : "—";
+    $("policyInfo").textContent = ready
+      ? allowed + " allowed by judge · Synced " + fmtTime(feed.updated_ms)
+      : "Local decision feed unavailable";
+    return rows;
+  }
+
+  function filteredEvents() {
+    const q = $("searchInput").value.trim().toLowerCase();
+    const id = /^#\d+$/.test(q) ? q.slice(1) : null;
+    return lastEvents.filter(ev => {
+      if (currentSource !== "all" && currentSource !== ev.source) return false;
+      if (currentFilter === "alerts") {
+        if (ev.outcome === "safe") return false;
+      } else if (currentFilter !== "all" && currentFilter !== ev.outcome) {
+        return false;
+      }
+      if (!q) return true;
+      if (id) return String(ev.id) === id;
+      return [ev.source, ev.verdict, ev.mode, ev.source_url, ev.category, ev.snippet, ev.tool,
+        ev.reason, REASONS[ev.reason], JUDGES[ev.judge], ev.severity, "#" + ev.id
+      ].join(" ").toLowerCase().includes(q);
+    });
+  }
+
+  function scanContent(ev, left, card) {
+    left.appendChild(el("span", "score", "score " + Number(ev.score).toFixed(4)));
+    if (Number.isFinite(ev.injection_review?.score)) {
+      left.appendChild(el("span", "score", "review " + ev.injection_review.score.toFixed(4)));
+      if (Number.isFinite(ev.injection_review.wolf?.score)) {
+        left.appendChild(el("span", "score", "wolf " + ev.injection_review.wolf.score.toFixed(4)));
+      }
+    }
+    left.appendChild(el("span", "pill", ev.mode || "unknown"));
+    if (ev.category) left.appendChild(el("span", "pill cat", ev.category));
+    card.appendChild(el("div", "src", ev.source_url || "Source unavailable"));
+    if (ev.snippet) card.appendChild(el("pre", "snippet", ev.snippet));
+  }
+
+  function policyContent(ev, left, card) {
+    left.appendChild(el("span", "decision", REASONS[ev.reason] || "Tool policy"));
+    const detail = el("div", "policy-line");
+    detail.appendChild(el("span", "tool", ev.tool === "other" ? "Tool name withheld" : ev.tool));
+    if (ev.severity) detail.appendChild(el("span", "context", ev.severity + " severity"));
+    detail.appendChild(el("span", "context", JUDGES[ev.judge]));
+    if (ev.verdict === "flagged") detail.appendChild(el("span", "context", "Log only"));
+    card.appendChild(detail);
+  }
+
+  function renderEvents() {
+    const filtered = filteredEvents();
+    const list = $("eventsList");
     list.replaceChildren();
-    if (filtered.length === 0) {
+    $("eventCount").textContent = filtered.length + (filtered.length === 1 ? " decision" : " decisions");
+    if (!filtered.length) {
       currentPage = 1;
       renderPager(0, 1, 0, 0);
-      list.appendChild(
-        el("div", "empty", q ? "No events match your filter." : "No guard decisions recorded yet for this view.")
-      );
+      let message = "No decisions match these filters.";
+      if (currentSource === "safeagents" && policyStatus !== "ok") {
+        message = "SafeAgents history is unavailable on this connection.";
+      } else if (currentSource === "safeagents" && currentFilter === "safe") {
+        message = "SafeAgents records alerts only. Choose All verdicts to see logged tool calls.";
+      } else if (!lastEvents.length) {
+        message = "No recent decisions recorded.";
+      }
+      list.appendChild(el("div", "empty", message));
       return;
     }
 
-    const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
-    if (currentPage > totalPages) currentPage = totalPages;
-    if (currentPage < 1) currentPage = 1;
-
+    const totalPages = Math.ceil(filtered.length / pageSize);
+    currentPage = Math.max(1, Math.min(currentPage, totalPages));
     const startIdx = (currentPage - 1) * pageSize;
     const endIdx = Math.min(filtered.length, startIdx + pageSize);
-    const pageSlice = filtered.slice(startIdx, endIdx);
-
-    for (const ev of pageSlice) {
-      const verdict = canonicalVerdict(ev.verdict);
-      const card = el("article", "ev v-" + verdict);
-
+    for (const ev of filtered.slice(startIdx, endIdx)) {
+      const local = ev.source === "safeagents";
+      const label = local ? "SafeAgents" : "Nemotron";
+      const card = el("article", "ev v-" + ev.outcome + (local ? " policy" : ""));
       const top = el("div", "ev-top");
       const left = el("div", "ev-left");
-      left.appendChild(el("span", "badge b-" + verdict, verdict));
-      left.appendChild(el("span", "score", "score=" + Number(ev.score || 0).toFixed(4)));
-      if (ev.injection_review && Number.isFinite(ev.injection_review.score)) {
-        left.appendChild(el("span", "score", "review=" + ev.injection_review.score.toFixed(4)));
-        if (ev.injection_review.wolf && Number.isFinite(ev.injection_review.wolf.score)) {
-          left.appendChild(el("span", "score", "wolf=" + ev.injection_review.wolf.score.toFixed(4)));
-        }
-      }
-      left.appendChild(el("span", "pill", ev.mode || "unknown"));
-      if (ev.category) {
-        left.appendChild(el("span", "pill cat", ev.category));
-      }
+      const status = local ? ev.verdict : { block: "Blocked", flag: "Flagged", safe: "Safe" }[ev.outcome];
+      left.appendChild(el("span", "badge b-" + ev.outcome, status));
+      left.appendChild(el("span", "source-tag", label));
       top.appendChild(left);
-
-      const rightText =
-        "#" + ev.id + " · " +
-        Number(ev.latency_ms || 0).toFixed(1) + " ms · " +
-        (ev.prompt_tokens || 0) + " tok · " +
-        (ev.chunks_scanned || 0) + "/" + (ev.total_chunks || 0) + " ch · " +
-        fmtTime(ev.timestamp_ms);
-      top.appendChild(el("div", "meta", rightText));
-      card.appendChild(top);
-
-      card.appendChild(el("div", "src", "source: " + (ev.source_url || "unknown")));
-
-      if (ev.snippet) {
-        card.appendChild(el("pre", "snippet", ev.snippet));
+      const meta = el("div", "meta");
+      const link = el("a", "event-link", "#" + ev.id);
+      link.href = "#" + ev.source + "-" + ev.id;
+      link.setAttribute("aria-label", "Open " + label + " event " + ev.id);
+      meta.appendChild(link);
+      if (!local) {
+        meta.append(" · " + Number(ev.latency_ms).toFixed(1) + " ms · " + ev.prompt_tokens +
+          " tok · " + ev.chunks_scanned + "/" + ev.total_chunks + " ch");
       }
+      meta.append(" · " + fmtTime(ev.timestamp_ms));
+      top.appendChild(meta);
+      card.appendChild(top);
+      if (local) policyContent(ev, left, card);
+      else scanContent(ev, left, card);
       list.appendChild(card);
     }
-
     renderPager(filtered.length, totalPages, startIdx, endIdx);
+  }
+
+  function markSource() {
+    for (const btn of $("sourcePills").querySelectorAll("button")) {
+      const selected = btn.dataset.source === currentSource;
+      btn.classList.toggle("active", selected);
+      btn.setAttribute("aria-pressed", String(selected));
+    }
+  }
+
+  function openLink() {
+    const match = location.hash.match(/^#(nemotron|safeagents)(?:-(\d+))?$/);
+    currentSource = match?.[1] || "all";
+    $("searchInput").value = match?.[2] ? "#" + match[2] : "";
+    $("verdictSelect").value = currentFilter = "all";
+    currentPage = 1;
+    markSource();
+    if (lastEvents.length) renderEvents();
+  }
+
+  function updateSourceLink() {
+    const hash = currentSource === "all" ? "" : "#" + currentSource;
+    history.replaceState(null, "", location.pathname + location.search + hash);
   }
 
   function stopTimer() {
@@ -220,7 +295,7 @@
   async function refresh() {
     const seq = ++reqSeq;
     try {
-      const qs = new URLSearchParams({ verdict: currentFilter, limit: String(FETCH_LIMIT) });
+      const qs = new URLSearchParams({ verdict: "all", limit: String(FETCH_LIMIT), include_safeagents: "true" });
       const res = await fetch("/v1/guard/events?" + qs.toString(), {
         headers: authHeaders(),
         cache: "no-store"
@@ -254,35 +329,34 @@
       if (seq !== reqSeq) return;
 
       const s = data.stats || {};
-      const h = data.ring_counts || {};
       const totalScans = (s.scan_safe || 0) + (s.scan_flag || 0) + (s.scan_block || 0);
       const sessionScans = s.session_scans ?? totalScans;
-
+      $("overview").classList.remove("hidden");
       $("statusDot").classList.remove("err");
-      $("headerSub").textContent =
-        (s.model || "nemotron-3.5-decision-8b-nvfp4") +
-        " · max_seq=" + (s.max_seq_len || 8192) +
-        " · native Blackwell FP8+NVFP4";
-
-      $("kTotal").textContent = String(totalScans);
-      $("kUptime").textContent = String(sessionScans) + " scans this session · uptime " + fmtUptime(s.uptime_secs);
-      $("kBlock").textContent = String(s.scan_block ?? 0);
-      $("kBlockHist").textContent = "in loaded history: " + String(h.block ?? 0);
-      $("kFlag").textContent = String(s.scan_flag ?? 0);
-      $("kFlagHist").textContent = "in loaded history: " + String(h.flag ?? 0);
-      $("kSafe").textContent = String(s.scan_safe ?? 0);
-      $("kSafeHist").textContent = "in loaded history: " + String(h.safe ?? 0);
-      $("kLat").textContent = Number(s.avg_latency_ms || 0).toFixed(1) + " ms";
+      $("headerSub").textContent = (s.model || "Nemotron") + " · " +
+        (s.max_seq_len || 8192).toLocaleString() + " token context";
+      $("kTotal").textContent = totalScans.toLocaleString();
+      $("kUptime").textContent = sessionScans.toLocaleString() + " scans this session · Uptime " + fmtUptime(s.uptime_secs);
+      $("kBlock").textContent = (s.scan_block || 0).toLocaleString();
+      $("kFlag").textContent = (s.scan_flag || 0).toLocaleString();
+      $("kSafe").textContent = (s.scan_safe || 0).toLocaleString();
+      $("kLat").textContent = s.requests_total === 0 ? "—" : Number(s.avg_latency_ms || 0).toFixed(1) + " ms";
       $("kVram").textContent =
         "Weights " + (s.vram_weights_mb || 0) + " MiB · Scratch " + (s.vram_scratch_mb || 0) + " MiB";
-
       const cap = data.ring_capacity || FETCH_LIMIT;
-      $("persistInfo").textContent = data.audit_persistent
-        ? "Audit log: persistent JSONL enabled (showing up to " + cap + " recent events; snippets saved only for flag/block)"
-        : "Audit log: in-memory ring buffer (" + cap + " events; pass --audit-log to persist across restarts)";
-      $("lastUpdated").textContent = "Last updated: " + new Date().toLocaleTimeString();
+      const recent = data.ring_counts || {};
+      $("persistInfo").textContent = (data.audit_persistent ? "Persistent audit" : "In-memory audit") +
+        " · Last " + (recent.total ?? cap) + " scans · " + (recent.block ?? 0) + " blocked · " +
+        (recent.flag ?? 0) + " flagged · " + (recent.safe ?? 0) + " safe";
+      $("lastUpdated").textContent = "Updated " + new Date().toLocaleTimeString();
 
-      lastEvents = Array.isArray(data.events) ? data.events : [];
+      const scans = Array.isArray(data.events) ? data.events : [];
+      const calls = policySummary(data.safeagents);
+      policyStatus = data.safeagents?.status;
+      lastEvents = [
+        ...scans.map(ev => ({...ev, source: "nemotron", outcome: ev.verdict})),
+        ...calls.map(ev => ({...ev, source: "safeagents", outcome: ev.verdict === "blocked" ? "block" : "flag"}))
+      ].sort((a, b) => b.timestamp_ms - a.timestamp_ms || b.id - a.id);
       renderEvents();
     } catch (err) {
       if (seq !== reqSeq) return;
@@ -305,21 +379,30 @@
     refresh();
   }
 
-  $("filterPills").addEventListener("click", (e) => {
-    const btn = e.target.closest("button[data-filter]");
+  $("sourcePills").addEventListener("click", e => {
+    const btn = e.target.closest("button[data-source]");
     if (!btn) return;
-    currentFilter = btn.dataset.filter;
+    if (/^#\d+$/.test($("searchInput").value)) $("searchInput").value = "";
+    currentSource = btn.dataset.source;
     currentPage = 1;
-    for (const b of $("filterPills").querySelectorAll("button")) {
-      b.classList.toggle("active", b === btn);
+    if (currentSource === "safeagents" && currentFilter === "safe") {
+      $("verdictSelect").value = currentFilter = "all";
     }
-    refresh();
+    markSource();
+    updateSourceLink();
+    renderEvents();
   });
-
-  $("searchInput").addEventListener("input", () => {
+  $("verdictSelect").addEventListener("change", () => {
+    currentFilter = $("verdictSelect").value;
     currentPage = 1;
     renderEvents();
   });
+  $("searchInput").addEventListener("input", () => {
+    currentPage = 1;
+    if (/^#(nemotron|safeagents)-/.test(location.hash)) updateSourceLink();
+    renderEvents();
+  });
+  window.addEventListener("hashchange", openLink);
 
   $("pageSizeSelect").value = String(pageSize);
   $("pageSizeSelect").addEventListener("change", (e) => {
@@ -340,14 +423,7 @@
   $("firstPageBtn").addEventListener("click", () => goToPage(1));
   $("prevPageBtn").addEventListener("click", () => goToPage(Math.max(1, currentPage - 1)));
   $("nextPageBtn").addEventListener("click", () => goToPage(currentPage + 1));
-  $("lastPageBtn").addEventListener("click", () => {
-    const q = $("searchInput").value.trim().toLowerCase();
-    const count = lastEvents.filter((ev) => {
-      if (!q) return true;
-      return [ev.verdict || "", ev.mode || "", ev.source_url || "", ev.category || "", ev.snippet || ""].join(" ").toLowerCase().includes(q);
-    }).length;
-    goToPage(Math.max(1, Math.ceil(count / pageSize)));
-  });
+  $("lastPageBtn").addEventListener("click", () => goToPage(Math.max(1, Math.ceil(filteredEvents().length / pageSize))));
   $("pagerPages").addEventListener("click", (e) => {
     const btn = e.target.closest("button[data-page]");
     if (!btn) return;
@@ -359,7 +435,8 @@
   $("autoBtn").addEventListener("click", () => {
     autoRefresh = !autoRefresh;
     $("autoBtn").classList.toggle("active", autoRefresh);
-    $("autoBtn").textContent = autoRefresh ? "Auto-refresh: 5s" : "Auto-refresh: off";
+    $("autoBtn").setAttribute("aria-pressed", String(autoRefresh));
+    $("autoBtn").textContent = autoRefresh ? "Auto-refresh · 5s" : "Auto-refresh off";
     resetTimer();
   });
   $("saveKeyBtn").addEventListener("click", submitApiKey);
@@ -380,6 +457,7 @@
     $("authBox").classList.add("show");
   });
 
+  openLink();
   refresh();
   resetTimer();
 })();
