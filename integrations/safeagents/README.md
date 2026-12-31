@@ -49,3 +49,19 @@ For live updates, run `send --target guard-host --follow` as a single user servi
 The [launchd template](com.streamline.guard-safeagents.plist) uses `__HOME__` and `__SSH_TARGET__` placeholders. Replace them with the absolute home directory and alias before loading the file under `~/Library/LaunchAgents/`. Use `plutil -lint` to check it and `launchctl bootstrap "gui/$(id -u)" PATH_TO_PLIST` for installation.
 
 To stop publishing, run `launchctl bootout "gui/$(id -u)/com.streamline.guard-safeagents"`. To hide previously delivered history, unset the two snapshot settings and restart the Guard server. The original SafeAgents journal and Guard audit log are independent.
+
+## OMP approval events
+
+Install the [OMP execution gate and scoped proxy](../omp/README.md) to enforce approvals. An ordinary dashboard reader only displays decisions. Upgrade the server and receiver before enabling the new sender. Older readers reject unknown reason codes and keep their previous snapshot.
+
+The scoped proxy records **Destination outside operator scope** when a destination passes the original check based on conversation context alone. OMP records **Execution approval declined**, **Execution approval unavailable** and **Execution retry blocked** in a separate private file. A retry means another execution request arrived while review was pending or stopped. It does not establish intent. Approved commands are absent from this file.
+
+```sh
+blocks="$HOME/.local/share/streamline-guard/approvals.jsonl"
+"$HOME/.local/bin/guard-safeagents" snapshot --approvals "$blocks"
+"$HOME/.local/bin/guard-safeagents" send --target guard-host --approvals "$blocks"
+```
+
+For live delivery, add `--approvals` and the absolute file path as separate arguments to the existing publisher before loading it. The macOS watcher follows both files, including rotations. The reader takes at most 8 MiB per file and merges at most 500 events in total. A configured file must exist and be readable. Omit the flag for the original single-journal behavior.
+
+Filter **SafeAgents** and search for `OMP` or `retry`. OMP IDs are random and independent of SafeAgents journal numbers. The projection accepts only a timestamp, ID, fixed reason and one of `bash`, `eval` or `other` from the approval file. Commands, destinations and dialog contents never enter that file.

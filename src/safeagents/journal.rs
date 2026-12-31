@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_TAIL: u64 = 8 * 1024 * 1024;
@@ -61,8 +61,41 @@ struct Signal {
     severity: Option<Severity>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovalBlock {
+    id: u64,
+    timestamp_ms: u64,
+    reason: Reason,
+    tool: String,
+}
+
+fn approval_event(line: &[u8]) -> Option<PolicyEvent> {
+    let row: ApprovalBlock = serde_json::from_slice(line).ok()?;
+    if !(1..=MAX_JS_INTEGER).contains(&row.id)
+        || !(1..=MAX_JS_INTEGER).contains(&row.timestamp_ms)
+        || !matches!(row.tool.as_str(), "bash" | "eval" | "other")
+        || !matches!(
+            row.reason,
+            Reason::ApprovalDenied | Reason::ApprovalUnavailable | Reason::ApprovalRetry
+        )
+    {
+        return None;
+    }
+    Some(PolicyEvent {
+        id: row.id,
+        timestamp_ms: row.timestamp_ms,
+        verdict: Verdict::Blocked,
+        tool: row.tool,
+        reason: row.reason,
+        judge: Judge::None,
+        severity: None,
+    })
+}
+
 pub struct Journal {
     pub path: PathBuf,
+    pub approvals: Option<PathBuf>,
     extra_tools: HashSet<String>,
 }
 
@@ -74,15 +107,16 @@ impl Journal {
         );
         Ok(Self {
             path,
+            approvals: None,
             extra_tools: extra.into_iter().collect(),
         })
     }
 
-    pub fn open(&self) -> Result<File> {
+    fn open_owned(path: &Path) -> Result<File> {
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&self.path)?;
+            .open(path)?;
         let meta = file.metadata()?;
         // SAFETY: geteuid takes no arguments and has no preconditions.
         ensure!(
@@ -92,11 +126,22 @@ impl Journal {
         Ok(file)
     }
 
-    pub fn snapshot(&self) -> Result<Vec<u8>> {
-        self.read(&mut self.open()?)
+    pub fn open(&self) -> Result<File> {
+        Self::open_owned(&self.path)
     }
 
-    pub fn read(&self, file: &mut File) -> Result<Vec<u8>> {
+    pub fn open_approvals(&self) -> Result<Option<File>> {
+        self.approvals.as_deref().map(Self::open_owned).transpose()
+    }
+
+    pub fn snapshot(&self) -> Result<Vec<u8>> {
+        self.read(&mut self.open()?, self.open_approvals()?.as_mut())
+    }
+
+    fn tail(
+        file: &mut File,
+        project: impl Fn(&[u8]) -> Option<PolicyEvent>,
+    ) -> Result<Vec<PolicyEvent>> {
         let size = file.metadata()?.len();
         let offset = size.saturating_sub(MAX_TAIL);
         file.seek(SeekFrom::Start(offset))?;
@@ -111,10 +156,7 @@ impl Journal {
         let mut events = Vec::new();
         let mut seen = HashSet::new();
         for line in tail.rsplit(|b| *b == b'\n').skip(1) {
-            let Ok(raw) = serde_json::from_slice::<Entry>(line) else {
-                continue;
-            };
-            if let Some(row) = self.project(raw) {
+            if let Some(row) = project(line) {
                 if seen.insert((row.timestamp_ms, row.id)) {
                     events.push(row);
                     if events.len() == MAX_EVENTS {
@@ -127,6 +169,19 @@ impl Journal {
             size == 0 || !events.is_empty(),
             "No complete tool decisions"
         );
+        Ok(events)
+    }
+
+    pub fn read(&self, file: &mut File, approvals: Option<&mut File>) -> Result<Vec<u8>> {
+        let mut events = Self::tail(file, |line| {
+            self.project(serde_json::from_slice(line).ok()?)
+        })?;
+        if let Some(approvals) = approvals {
+            events.extend(Self::tail(approvals, approval_event)?);
+            events.sort_by_key(|e| std::cmp::Reverse((e.timestamp_ms, e.id)));
+            events.dedup_by_key(|e| (e.timestamp_ms, e.id));
+            events.truncate(MAX_EVENTS);
+        }
         let updated_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
         let data = serde_json::to_vec(&Snapshot {
             version: 1,
@@ -157,6 +212,7 @@ impl Journal {
         let signal = row.signals.iter().max_by_key(|s| s.severity);
         let reason = match row.reason.as_deref() {
             Some("undeclared tool") => Reason::UndeclaredTool,
+            Some(s) if s.starts_with("untrusted destination:") => Reason::UntrustedDestination,
             Some(s) if s.starts_with("host ") => Reason::HostScope,
             _ if matches!(judge, Judge::Block) => Reason::JudgeBlocked,
             _ if matches!(judge, Judge::Error) => Reason::JudgeUnavailable,

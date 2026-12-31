@@ -258,6 +258,7 @@ safeagents start https://api.anthropic.com \
 ```
 
 ## Included Integrations & Automation
+- **[OMP and Tern execution approval](integrations/omp/README.md)** requires a human decision for each shell or code execution. The companion SafeAgents launcher prevents chat and tool output from expanding host access. [Dashboard setup](integrations/safeagents/README.md#omp-approval-events) covers redacted denials and retries. Install both layers for enforcement. The log-only judge example above is for observation.
 - The **[LiteLLM pre-call guardrail](integrations/litellm/guard_callback.py)** scans `tool` outputs (`web_content` mode) and `user` turns (`user_prompt` mode). It allows requests on transport timeout by default.
 - **LiteLLM Smart Router:** [`integrations/litellm/smart_router.py`](integrations/litellm/smart_router.py) — ~40 ms calibrated `/v1/systemone` router sending simple lookups to a fast model and complex/coding/multimodal turns to a heavy model.
 - **Open WebUI Global Filter:** [`integrations/open-webui/streamline_guard_filter.py`](integrations/open-webui/streamline_guard_filter.py) — scans retrieved `<context>` RAG/web blocks (`web_content` mode), tool outputs, and user prompts with configurable Open WebUI Valves.

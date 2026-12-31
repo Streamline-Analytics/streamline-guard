@@ -133,6 +133,10 @@
   const REASONS = {
     undeclared_tool: "Undeclared tool",
     host_scope: "Host outside the conversation",
+    untrusted_destination: "Destination outside operator scope",
+    approval_denied: "Execution approval declined",
+    approval_unavailable: "Execution approval unavailable",
+    approval_retry: "Execution retry blocked",
     scanner: "Scanner finding",
     judge_blocked: "Judge rejected the call",
     judge_unavailable: "Judge unavailable",
@@ -142,6 +146,11 @@
     git_objects: "Unreachable Git objects"
   };
   const JUDGES = { allow: "Judge allowed", block: "Judge blocked", error: "Judge unavailable", none: "No judge called" };
+
+  function sourceLabel(ev) {
+    if (ev.source !== "safeagents") return "Nemotron";
+    return ev.reason.startsWith("approval_") ? "OMP" : "SafeAgents";
+  }
 
   function policySummary(feed) {
     const ready = feed?.status === "ok" && Array.isArray(feed.events);
@@ -172,7 +181,7 @@
       }
       if (!q) return true;
       if (id) return String(ev.id) === id;
-      return [ev.source, ev.verdict, ev.mode, ev.source_url, ev.category, ev.snippet, ev.tool,
+      return [ev.source, sourceLabel(ev), ev.verdict, ev.mode, ev.source_url, ev.category, ev.snippet, ev.tool,
         ev.reason, REASONS[ev.reason], JUDGES[ev.judge], ev.severity, "#" + ev.id
       ].join(" ").toLowerCase().includes(q);
     });
@@ -228,7 +237,7 @@
     const endIdx = Math.min(filtered.length, startIdx + pageSize);
     for (const ev of filtered.slice(startIdx, endIdx)) {
       const local = ev.source === "safeagents";
-      const label = local ? "SafeAgents" : "Nemotron";
+      const label = sourceLabel(ev);
       const card = el("article", "ev v-" + ev.outcome + (local ? " policy" : ""));
       const top = el("div", "ev-top");
       const left = el("div", "ev-left");

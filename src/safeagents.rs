@@ -39,6 +39,10 @@ pub enum Verdict {
 pub enum Reason {
     UndeclaredTool,
     HostScope,
+    UntrustedDestination,
+    ApprovalDenied,
+    ApprovalUnavailable,
+    ApprovalRetry,
     Scanner,
     JudgeBlocked,
     JudgeUnavailable,
