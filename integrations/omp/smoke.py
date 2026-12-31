@@ -1,6 +1,5 @@
 """Exercise an OMP binary over RPC in a temporary home with a loopback model."""
 
-import errno
 import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -43,26 +42,28 @@ class Model(BaseHTTPRequestHandler):
         self.wfile.write(b"data: [DONE]\n\n")
 
 
-class ProbeHome(tempfile.TemporaryDirectory):
-    def cleanup(self):
-        # Some OMP builds finish unpacking their native worker after RPC exits.
-        for attempt in range(6):
-            try:
-                return super().cleanup()
-            except OSError as error:
-                if error.errno != errno.ENOTEMPTY or attempt == 5:
-                    raise
-                time.sleep(0.2)
+def wait_for_worker(runtime):
+    # RPC can exit before the isolated daemon has even bound its sockets.
+    # On older hosts the launch claim may outlive the daemon itself.
+    for _ in range(100):
+        starting = (runtime / "launch.claim").exists() and not (runtime / "touch.sock.bind.lock").exists()
+        if not starting and not any(runtime.glob("*.sock")):
+            return
+        time.sleep(0.1)
+    raise TimeoutError("Temporary OMP worker did not finish")
 
 
 def probe(binary, port, decision):
-    with ProbeHome() as temp:
+    with tempfile.TemporaryDirectory(prefix="sg-omp-") as temp:
         home = Path(temp)
         agent = home / ".omp/agent"
+        runtime = home / "daemon"
         (agent / "extensions").mkdir(parents=True)
         existing = agent / "extensions/streamline-web.ts"
         existing.write_text("export default function web() {}")
-        env = {"HOME": temp, "PATH": os.environ["PATH"], "PROBE_KEY": "fixture", "TMPDIR": temp}
+        env = {"HOME": temp, "PATH": os.environ["PATH"], "PROBE_KEY": "fixture", "TMPDIR": temp,
+               "OMP_DAEMON_DIR": str(runtime), "OMP_DAEMON_IDLE_GRACE_MS": "200",
+               "OMP_DAEMON_RESUME_LEASE_GRACE_MS": "250"}
         for options in ([], ["--check"]):
             subprocess.run([sys.executable, "-I", INSTALLER, *options], env=env, check=True,
                            stdout=subprocess.DEVNULL)
@@ -116,6 +117,8 @@ def probe(binary, port, decision):
                 timeout.cancel()
                 if process.poll() is None:
                     process.kill()
+                    process.wait()
+                wait_for_worker(runtime)
         assert process.returncode == 0, process.returncode
         assert prompts == (0 if decision == "headless" else 2), prompts
         assert len(results) == (2 if decision == "headless" else 3), results
