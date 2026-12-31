@@ -9,6 +9,25 @@ permissions:
   contents: read
 
 jobs:
+  approval-integrations:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check one-time execution approval
+        run: node --test integrations/omp/approval.test.mjs
+      - name: Verify the pinned proxy in memory
+        run: |
+          python -m pip install 'safeagents @ git+https://github.com/huggingface/safeagents.git@fbc06c774bc22c8f0cc2abd463bc07ecda9cd6cc'
+          python -I -m unittest discover -s integrations/safeagents
+
   unit-tests:
     runs-on: ubuntu-latest
     env:

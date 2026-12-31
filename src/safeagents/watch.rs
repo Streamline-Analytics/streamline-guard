@@ -22,6 +22,12 @@ impl Watch {
         if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
             return Err(io::Error::last_os_error());
         }
+        queue.add(file)?;
+        Ok(queue)
+    }
+
+    fn add(&self, file: &File) -> io::Result<()> {
+        let fd = self.0.as_raw_fd();
         let change = libc::kevent {
             ident: file.as_raw_fd() as _,
             filter: libc::EVFILT_VNODE,
@@ -39,7 +45,7 @@ impl Watch {
         if unsafe { libc::kevent(fd, &change, 1, ptr::null_mut(), 0, ptr::null()) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(queue)
+        Ok(())
     }
 
     fn wait(&self) -> io::Result<()> {
@@ -75,13 +81,21 @@ fn same_file(a: &Metadata, b: &Metadata) -> bool {
 
 async fn publish_and_wait(journal: &Journal, target: &str) -> Result<()> {
     let mut file = journal.open()?;
+    let mut approvals = journal.open_approvals()?;
     // Arm before reading. An append during SSH delivery stays pending in the queue.
     let watch = Watch::arm(&file)?;
+    if let (Some(blocks), Some(path)) = (&approvals, &journal.approvals) {
+        watch.add(blocks)?;
+        ensure!(
+            same_file(&blocks.metadata()?, &path.symlink_metadata()?),
+            "Approval journal rotated"
+        );
+    }
     ensure!(
         same_file(&file.metadata()?, &journal.path.symlink_metadata()?),
         "Journal rotated"
     );
-    let payload = journal.read(&mut file)?;
+    let payload = journal.read(&mut file, approvals.as_mut())?;
     crate::send(target, &payload).await?;
     watch.wait()?;
     Ok(())
@@ -116,17 +130,26 @@ mod tests {
     fn appends_and_replacements_during_delivery_wake_the_reader() {
         let dir = crate::bridge_tests::Temp::new();
         let journal = dir.journal("{}\n");
-        for replace in [false, true] {
+        let approvals = journal.path.with_file_name("approvals.jsonl");
+        fs::write(&approvals, "").unwrap();
+        for (path, replace) in [
+            (&journal.path, false),
+            (&journal.path, true),
+            (&approvals, false),
+            (&approvals, true),
+        ] {
             let file = journal.open().unwrap();
+            let second = File::open(&approvals).unwrap();
             let watch = Watch::arm(&file).unwrap();
+            watch.add(&second).unwrap();
             if replace {
-                let replacement = journal.path.with_extension("new");
+                let replacement = path.with_extension("new");
                 fs::write(&replacement, "{}\n").unwrap();
-                fs::rename(&replacement, &journal.path).unwrap();
+                fs::rename(&replacement, path).unwrap();
             } else {
                 fs::OpenOptions::new()
                     .append(true)
-                    .open(&journal.path)
+                    .open(path)
                     .unwrap()
                     .write_all(b"{}\n")
                     .unwrap();
@@ -136,8 +159,9 @@ mod tests {
                 let _ = tx.send(watch.wait());
             });
             rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+            let watched = if path == &approvals { second } else { file };
             assert_eq!(
-                same_file(&file.metadata().unwrap(), &journal.path.metadata().unwrap()),
+                same_file(&watched.metadata().unwrap(), &path.metadata().unwrap()),
                 !replace
             );
         }

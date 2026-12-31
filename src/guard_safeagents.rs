@@ -57,6 +57,9 @@ struct Options {
     /// Defaults to ~/.safeagents/calls.jsonl.
     #[arg(long)]
     journal: Option<PathBuf>,
+    /// Merge redacted blocks from the optional OMP approval extension.
+    #[arg(long)]
+    approvals: Option<PathBuf>,
     /// Permit an additional exact tool identifier in exported metadata. Repeatable.
     #[arg(long)]
     tool: Vec<String>,
@@ -74,7 +77,9 @@ impl Options {
             Some(path) => path,
             None => home()?.join(".safeagents/calls.jsonl"),
         };
-        Journal::new(path, self.tool)
+        let mut journal = Journal::new(path, self.tool)?;
+        journal.approvals = self.approvals;
+        Ok(journal)
     }
 }
 

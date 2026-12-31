@@ -1,17 +1,22 @@
 use super::*;
 use serde_json::{json, Value};
 use std::os::unix::fs::symlink;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) struct Temp(PathBuf);
 
 impl Temp {
     pub(crate) fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let index = NEXT.fetch_add(1, Ordering::Relaxed);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("guard-fixture-{}-{nonce}", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "guard-fixture-{}-{nonce}-{index}",
+            std::process::id()
+        ));
         DirBuilder::new().mode(0o700).create(&path).unwrap();
         Self(path)
     }
@@ -96,6 +101,78 @@ fn only_last_five_hundred_complete_distinct_events_are_retained() {
     assert_eq!(data.events.len(), 500);
     assert_eq!(data.events.first().unwrap().id, 505);
     assert_eq!(data.events.last().unwrap().id, 6);
+}
+
+#[test]
+fn proxy_and_approval_blocks_are_redacted_and_merged_by_time() {
+    let dir = Temp::new();
+    let mut proxy = entry(23);
+    proxy["reason"] = json!("untrusted destination: PRIVATE_REASON");
+    let mut journal = dir.journal(&format!("{proxy}\n"));
+    let path = dir.0.join("approvals.jsonl");
+    let mut row = json!({"id":1234567890123u64,"timestamp_ms":1700000000126u64,
+                        "reason":"approval_denied","tool":"bash"});
+    let mut input = format!("{row}\n{row}\n");
+    for (key, value) in [
+        ("tool", json!("PRIVATE_NAME")),
+        ("reason", json!("host_scope")),
+        ("timestamp_ms", json!(0)),
+        ("id", json!(MAX_BYTES + safeagents::MAX_JS_INTEGER)),
+        ("command", json!("PRIVATE_COMMAND")),
+        ("verdict", json!("suspicious")),
+    ] {
+        let mut bad = row.clone();
+        bad["id"] = json!(5);
+        bad[key] = value;
+        input.push_str(&format!("{bad}\n"));
+    }
+    row["timestamp_ms"] = json!(1700000000127u64);
+    row["reason"] = json!("approval_retry");
+    row["tool"] = json!("other");
+    fs::write(&path, format!("{input}{row}\n{{")).unwrap();
+    journal.approvals = Some(path.clone());
+    let data = journal.snapshot().unwrap();
+    assert!(!String::from_utf8_lossy(&data).contains("PRIVATE"));
+    receive(&dir.0, &data[..]).unwrap();
+    let received = fs::read(dir.0.join("safeagents.json")).unwrap();
+    let rows = json!(parse_snapshot(&received).unwrap().events);
+    assert_eq!(rows.as_array().unwrap().len(), 3);
+    assert_eq!(rows[0]["reason"], "approval_retry");
+    assert_eq!(rows[0]["judge"], "none");
+    assert_eq!(rows[0]["verdict"], "blocked");
+    assert_eq!(rows[1]["reason"], "approval_denied");
+    assert_eq!(rows[2]["reason"], "untrusted_destination");
+    let link = dir.0.join("link");
+    symlink(path, &link).unwrap();
+    journal.approvals = Some(link);
+    assert!(journal.snapshot().is_err());
+}
+
+#[test]
+fn optional_approval_file_respects_the_shared_event_limit() {
+    let dir = Temp::new();
+    let mut journal = dir.journal(
+        &(1..=500)
+            .map(|i| format!("{}\n", entry(i)))
+            .collect::<String>(),
+    );
+    let path = dir.0.join("approvals.jsonl");
+    fs::write(&path, "").unwrap();
+    journal.approvals = Some(path.clone());
+    assert_eq!(
+        parse_snapshot(&journal.snapshot().unwrap())
+            .unwrap()
+            .events
+            .len(),
+        500
+    );
+    let row = json!({"id":777, "timestamp_ms":1700000000130u64,
+                    "reason":"approval_unavailable","tool":"eval"});
+    fs::write(&path, format!("{row}\n")).unwrap();
+    let rows = parse_snapshot(&journal.snapshot().unwrap()).unwrap().events;
+    assert_eq!(rows.len(), 500);
+    assert_eq!(rows.first().unwrap().id, 777);
+    assert_eq!(rows.last().unwrap().id, 2);
 }
 
 #[test]
